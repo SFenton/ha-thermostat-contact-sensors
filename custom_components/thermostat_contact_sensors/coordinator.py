@@ -36,8 +36,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_AREA_DUCT_TEMPERATURE_SENSORS,
     CONF_AREA_ENABLED,
     CONF_AREA_FORCE_TRACK_WHEN_CRITICAL,
+    CONF_AREA_PLUME_SENSORS,
     CONF_AREA_TRACK_ONLY_WHEN_OCCUPIED,
     CONF_AREA_VENT_OPEN_DELAY_SECONDS,
     CONF_AWAY_COOL_TEMP_DIFF,
@@ -45,6 +47,7 @@ from .const import (
     CONF_AWAY_PRESENCE_ENTITY,
     CONF_CLOSE_TIMEOUT,
     CONF_COOLING_BOOST_OFFSET,
+    CONF_COUNT_UNAVAILABLE_VENTS_AS_CLOSED,
     CONF_ECO_MODE_CRITICAL_TRACKING,
     CONF_GRACE_PERIOD_MINUTES,
     CONF_HEATING_BOOST_OFFSET,
@@ -87,18 +90,25 @@ from .const import (
     CONF_PREDICTIVE_TREND_WEIGHT,
     CONF_PREDICTIVE_TRIGGER_MARGIN,
     CONF_PREDICTIVE_WEATHER_ENTITY,
+    CONF_SPLIT_VENT_GROUPS,
     CONF_TEMPERATURE_DEADBAND,
     CONF_TEMPERATURE_SENSORS,
     CONF_UNOCCUPIED_COOLING_THRESHOLD,
     CONF_UNOCCUPIED_HEATING_THRESHOLD,
     CONF_VACATION_MODE_ENTITY,
     CONF_VENT_DEBOUNCE_SECONDS,
+    CONF_VENT_FAN_HARVEST_ENABLED,
+    CONF_VENT_MAX_TRANSITIONS_PER_DAY,
+    CONF_VENT_MAX_TRANSITIONS_PER_HOUR,
+    CONF_VENT_MIN_DWELL_SECONDS,
     CONF_VENT_OPEN_DELAY_SECONDS,
+    CONF_VENT_STICKY_MARGIN,
     CONF_VENTS,
     DEFAULT_AWAY_COOL_TEMP_DIFF,
     DEFAULT_AWAY_HEAT_TEMP_DIFF,
     DEFAULT_CLOSE_TIMEOUT,
     DEFAULT_COOLING_BOOST_OFFSET,
+    DEFAULT_COUNT_UNAVAILABLE_VENTS_AS_CLOSED,
     DEFAULT_ECO_MODE_CRITICAL_TRACKING,
     DEFAULT_GRACE_PERIOD_MINUTES,
     DEFAULT_HEATING_BOOST_OFFSET,
@@ -136,12 +146,18 @@ from .const import (
     DEFAULT_PREDICTIVE_RAIN_COOLING,
     DEFAULT_PREDICTIVE_TREND_WEIGHT,
     DEFAULT_PREDICTIVE_TRIGGER_MARGIN,
+    DEFAULT_SPLIT_VENT_GROUPS,
     DEFAULT_TEMPERATURE_DEADBAND,
     DEFAULT_UNOCCUPIED_COOLING_THRESHOLD,
     DEFAULT_UNOCCUPIED_HEATING_THRESHOLD,
     DEFAULT_VACATION_MODE_ENTITY,
     DEFAULT_VENT_DEBOUNCE_SECONDS,
+    DEFAULT_VENT_FAN_HARVEST_ENABLED,
+    DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY,
+    DEFAULT_VENT_MAX_TRANSITIONS_PER_HOUR,
+    DEFAULT_VENT_MIN_DWELL_SECONDS,
     DEFAULT_VENT_OPEN_DELAY_SECONDS,
+    DEFAULT_VENT_STICKY_MARGIN,
     DOMAIN,
     ECO_CRITICAL_ALL,
     ECO_CRITICAL_NONE,
@@ -222,6 +238,8 @@ class VentOnlyRoomTemperatureState:
     is_critical: bool = False
     critical_reason: str | None = None
     target_temperature: float | None = None
+    target_temp_low: float | None = None
+    target_temp_high: float | None = None
 
 
 class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
@@ -380,7 +398,32 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             vent_debounce_seconds=self._options.get(
                 CONF_VENT_DEBOUNCE_SECONDS, DEFAULT_VENT_DEBOUNCE_SECONDS
             ),
+            split_vent_groups=self._options.get(
+                CONF_SPLIT_VENT_GROUPS, DEFAULT_SPLIT_VENT_GROUPS
+            ),
+            count_unavailable_as_closed=self._options.get(
+                CONF_COUNT_UNAVAILABLE_VENTS_AS_CLOSED,
+                DEFAULT_COUNT_UNAVAILABLE_VENTS_AS_CLOSED,
+            ),
+            min_dwell_seconds=self._options.get(
+                CONF_VENT_MIN_DWELL_SECONDS, DEFAULT_VENT_MIN_DWELL_SECONDS
+            ),
+            sticky_margin=self._options.get(
+                CONF_VENT_STICKY_MARGIN, DEFAULT_VENT_STICKY_MARGIN
+            ),
+            max_transitions_per_hour=self._options.get(
+                CONF_VENT_MAX_TRANSITIONS_PER_HOUR,
+                DEFAULT_VENT_MAX_TRANSITIONS_PER_HOUR,
+            ),
+            max_transitions_per_day=self._options.get(
+                CONF_VENT_MAX_TRANSITIONS_PER_DAY,
+                DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY,
+            ),
+            fan_harvest_enabled=self._options.get(
+                CONF_VENT_FAN_HARVEST_ENABLED, DEFAULT_VENT_FAN_HARVEST_ENABLED
+            ),
         )
+        self._last_heating_end_time: datetime | None = None
 
         # Last vent control state
         self._last_vent_control_state: VentControlState | None = None
@@ -1156,17 +1199,129 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         """Return the last evaluated vent control state."""
         return self._last_vent_control_state
 
+    def _is_heating_plume_window_active(self) -> bool:
+        """Return True while furnace heating is active or within 15m plume cooldown."""
+        climate_state = self.hass.states.get(self.thermostat)
+        if climate_state is not None:
+            hvac_action = climate_state.attributes.get("hvac_action")
+            if hvac_action == "heating":
+                self._last_heating_end_time = dt_util.utcnow()
+                return True
+        return (
+            self._last_heating_end_time is not None
+            and dt_util.utcnow() - self._last_heating_end_time < timedelta(minutes=15)
+        )
+
     def get_area_temp_sensors(self) -> dict[str, list[str]]:
-        """Get temperature sensors for each area.
+        """Get temperature sensors for each area, masking plume sensors during heating.
 
         Returns:
             Dict of area_id -> list of temperature sensor entity IDs.
         """
+        plume_window_active = self._is_heating_plume_window_active()
         result = {}
         for area_id, area_config in self._areas_config.items():
-            temp_sensors = area_config.get(CONF_TEMPERATURE_SENSORS, [])
-            if temp_sensors:
-                result[area_id] = list(temp_sensors)
+            temp_sensors = list(area_config.get(CONF_TEMPERATURE_SENSORS, []))
+            if not temp_sensors:
+                continue
+            plume_sensors = set(area_config.get(CONF_AREA_PLUME_SENSORS, []) or ())
+            if plume_window_active and plume_sensors:
+                ambient_sensors = [s for s in temp_sensors if s not in plume_sensors]
+                if ambient_sensors:
+                    temp_sensors = ambient_sensors
+            result[area_id] = temp_sensors
+        return result
+
+    def _plume_heat_exclude_area_ids(self) -> set[str]:
+        """Return areas where a plume/equipment-adjacent sensor is overheated.
+
+        Triggers HEAT_EXCLUDE during heating so furnace air is not directed at
+        heat-generating equipment without skewing the area's ambient temperature.
+        """
+        excluded: set[str] = set()
+        overheat_offset = 1.7 if self.temperature_unit == UnitOfTemperature.CELSIUS else 3.0
+        for area_id, area_config in self._areas_config.items():
+            plume_sensors = area_config.get(CONF_AREA_PLUME_SENSORS, []) or []
+            if not plume_sensors:
+                continue
+            _, area_low, _ = self.thermostat_controller.get_area_target_temperatures(
+                area_id, hvac_mode_override=HVACMode.HEAT
+            )
+            if area_low is None and self._last_thermostat_state is not None:
+                area_low = self._last_thermostat_state.target_temp_low
+            if area_low is None:
+                continue
+            threshold = area_low + overheat_offset
+            for sensor_id in plume_sensors:
+                temp = get_temperature_from_state(
+                    self.hass.states.get(sensor_id), self.temperature_unit
+                )
+                if temp is not None and temp >= threshold:
+                    excluded.add(area_id)
+                    break
+        return excluded
+
+    def get_area_duct_temperatures(self) -> dict[str, float]:
+        """Return average duct temperature per area for fan free-cooling harvest.
+
+        Resolves explicitly configured per-area duct sensors first, then discovers
+        sibling temperature sensors on the same device as each area's vent cover
+        or matching ``sensor.<vent_stem>_duct_temperature``.
+        """
+        entity_reg = er.async_get(self.hass)
+        area_vents = self.get_area_vents()
+        result: dict[str, float] = {}
+
+        for area_id, vents in area_vents.items():
+            area_config = self._areas_config.get(area_id, {})
+            duct_sensor_ids: list[str] = list(
+                area_config.get(CONF_AREA_DUCT_TEMPERATURE_SENSORS, []) or []
+            )
+            if not duct_sensor_ids:
+                resolved_vents = self.vent_controller.resolve_area_vents(vents)
+                device_ids: set[str] = set()
+                for vent_id in resolved_vents:
+                    entry = entity_reg.async_get(vent_id)
+                    if entry is not None and entry.device_id:
+                        device_ids.add(entry.device_id)
+                if device_ids:
+                    for entry in entity_reg.entities.values():
+                        if (
+                            entry.device_id in device_ids
+                            and entry.domain == "sensor"
+                            and (
+                                entry.entity_id.endswith("_duct_temperature")
+                                or entry.device_class == "temperature"
+                                or entry.original_device_class == "temperature"
+                            )
+                        ):
+                            duct_sensor_ids.append(entry.entity_id)
+                if not duct_sensor_ids:
+                    for vent_id in resolved_vents:
+                        if not vent_id.startswith("cover."):
+                            continue
+                        stem = vent_id.removeprefix("cover.")
+                        candidates = [f"sensor.{stem}_duct_temperature"]
+                        if stem.endswith("_vent"):
+                            candidates.insert(
+                                0,
+                                f"sensor.{stem.removesuffix('_vent')}_duct_temperature",
+                            )
+                        for candidate in candidates:
+                            if self.hass.states.get(candidate) is not None:
+                                duct_sensor_ids.append(candidate)
+                                break
+
+            readings: list[float] = []
+            for sensor_id in dict.fromkeys(duct_sensor_ids):
+                temp = get_temperature_from_state(
+                    self.hass.states.get(sensor_id), self.temperature_unit
+                )
+                if temp is not None:
+                    readings.append(temp)
+            if readings:
+                result[area_id] = sum(readings) / len(readings)
+
         return result
 
     def _build_vent_only_room_temp_states(
@@ -1377,6 +1532,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 is_critical=is_critical,
                 critical_reason=critical_reason,
                 target_temperature=target_temperature,
+                target_temp_low=area_target_temp_low,
+                target_temp_high=area_target_temp_high,
             )
 
         return result
@@ -2001,6 +2158,18 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             if self._area_has_critical_override(area_id)
         }
 
+        climate_state = self.hass.states.get(self.thermostat)
+        physical_hvac_mode: HVACMode | None = None
+        physical_hvac_action: str | None = None
+        if climate_state is not None:
+            try:
+                physical_hvac_mode = HVACMode(climate_state.state)
+            except ValueError:
+                physical_hvac_mode = None
+            raw_action = climate_state.attributes.get("hvac_action")
+            if isinstance(raw_action, str):
+                physical_hvac_action = raw_action
+
         # Evaluate all vents
         control_state = self.vent_controller.evaluate_all_vents(
             area_vent_configs=area_vents,
@@ -2017,6 +2186,15 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             force_track_when_critical_area_ids=force_track_when_critical_area_ids,
             excluded_area_ids=excluded_area_ids,
             predictive_hvac_mode=predictive_hvac_mode,
+            heat_load_area_ids=self.heat_load_area_ids,
+            heat_exclude_area_ids=self._plume_heat_exclude_area_ids(),
+            unoccupied_heating_threshold=self._options.get(
+                CONF_UNOCCUPIED_HEATING_THRESHOLD,
+                DEFAULT_UNOCCUPIED_HEATING_THRESHOLD,
+            ),
+            physical_hvac_mode=physical_hvac_mode,
+            hvac_action=physical_hvac_action,
+            area_duct_temperatures=self.get_area_duct_temperatures(),
         )
 
         # Execute pending commands
@@ -2354,14 +2532,18 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
 
     async def _async_build_predictive_result(self) -> dict[str, Any]:
         """Build a Predictive Comfort Mode recommendation."""
-        comfort_low = self._option_float(
-            CONF_PREDICTIVE_COMFORT_LOW,
-            DEFAULT_PREDICTIVE_COMFORT_LOW,
-        )
-        comfort_high = self._option_float(
-            CONF_PREDICTIVE_COMFORT_HIGH,
-            DEFAULT_PREDICTIVE_COMFORT_HIGH,
-        )
+        if self.global_thermostat is not None:
+            comfort_low = float(self.global_thermostat.effective_target_temp_low)
+            comfort_high = float(self.global_thermostat.effective_target_temp_high)
+        else:
+            comfort_low = self._option_float(
+                CONF_PREDICTIVE_COMFORT_LOW,
+                DEFAULT_PREDICTIVE_COMFORT_LOW,
+            )
+            comfort_high = self._option_float(
+                CONF_PREDICTIVE_COMFORT_HIGH,
+                DEFAULT_PREDICTIVE_COMFORT_HIGH,
+            )
 
         indoor_temperature = self._average_numeric_states(
             self.predictive_temperature_sensors
@@ -2503,13 +2685,29 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         # It only applies while the house is still below the pre-heat target:
         # heating a house that is already warmer than that cannot bank any heat,
         # and holding HEAT would keep it from cooling while it is too warm.
-        if predicts_cold and heating_indoor_temperature < preheat_target:
+        # Also veto speculative pre-heat when a room has an active heat load and
+        # the rest of the house is already comfortably above comfort_low (+0.5).
+        heat_load_preheat_veto = (
+            bool(heat_load_area_ids)
+            and heating_indoor_temperature >= comfort_low + 0.5
+        )
+        if (
+            predicts_cold
+            and heating_indoor_temperature < preheat_target
+            and not heat_load_preheat_veto
+        ):
             mode = PREDICTIVE_MODE_PRE_HEAT
             target_temperature = preheat_target
             target_hvac_mode = HVACMode.HEAT
             reasons.append(
                 f"Predicted indoor temperature {heating_predicted_temperature:.1f}°F is below "
                 f"comfort low {comfort_low:.1f}°F"
+            )
+        elif predicts_cold and heat_load_preheat_veto:
+            reasons.append(
+                f"Pre-heat skipped: house is already at {heating_indoor_temperature:.1f}°F "
+                f"(above comfort low {comfort_low:.1f}°F) while heat-loaded room(s) "
+                f"{', '.join(heat_load_area_ids)} are active"
             )
         elif predicted_temperature > comfort_high + trigger_margin:
             mode = PREDICTIVE_MODE_PRE_COOL
@@ -3066,8 +3264,14 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         # changes state or key attributes like hvac_action.
         old_hvac_action = old_state.attributes.get("hvac_action") if old_state else None
         new_hvac_action = new_state.attributes.get("hvac_action")
+        if new_hvac_action == "heating" or (
+            old_hvac_action == "heating" and new_hvac_action != "heating"
+        ):
+            self._last_heating_end_time = dt_util.utcnow()
         if old_state is None or old_state.state != new_state.state or old_hvac_action != new_hvac_action:
             self.async_set_updated_data(None)
+        if old_hvac_action != new_hvac_action and not self.integration_paused:
+            self.hass.async_create_task(self.async_update_vents())
 
         if self.predictive_comfort_enabled and (
             old_state is None

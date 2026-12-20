@@ -2288,6 +2288,55 @@ class TestVirtualThermostatFallback:
         assert room_state.determining_temperature == 66.0
         assert room_state.target_temperature is None  # Not set in critical eval
 
+    def test_per_room_override_isolates_cooling_and_heating_demand(
+        self, mock_hass, controller, occupancy_tracker
+    ):
+        """Per-room virtual thermostat targets isolate demand evaluation per room."""
+        from custom_components.thermostat_contact_sensors.thermostat_control import (
+            determine_rooms_need_mode,
+        )
+
+        room_a_state = RoomTemperatureState(
+            area_id="room_a",
+            area_name="Room A",
+            is_active=True,
+            sensor_readings={"sensor.room_a": 73.5},
+            determining_temperature=73.5,
+            target_temperature=72.0,
+            target_temp_low=68.0,
+            target_temp_high=72.0,
+            is_satiated=False,
+        )
+        room_b_state = RoomTemperatureState(
+            area_id="room_b",
+            area_name="Room B",
+            is_active=True,
+            sensor_readings={"sensor.room_b": 73.5},
+            determining_temperature=73.5,
+            target_temperature=76.0,
+            target_temp_low=70.0,
+            target_temp_high=76.0,
+            is_satiated=True,
+        )
+
+        # Room A (73.5 vs own cool target 72.0) needs COOL even though global cool is 76.0
+        needs_heat, needs_cool = determine_rooms_need_mode(
+            {"room_a": room_a_state, "room_b": room_b_state},
+            target_temp_low=70.0,
+            target_temp_high=76.0,
+            deadband=0.5,
+        )
+        assert (needs_heat, needs_cool) == (False, True)
+
+        # Room B alone (73.5 vs own cool target 76.0) needs neither heat nor cool
+        needs_heat_b, needs_cool_b = determine_rooms_need_mode(
+            {"room_b": room_b_state},
+            target_temp_low=70.0,
+            target_temp_high=76.0,
+            deadband=0.5,
+        )
+        assert (needs_heat_b, needs_cool_b) == (False, False)
+
 
 # Additional test classes removed - they were testing non-existent methods
 # and complex internal behavior already covered by existing integration tests

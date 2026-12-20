@@ -18,9 +18,11 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from .const import (
+    CONF_AREA_DUCT_TEMPERATURE_SENSORS,
     CONF_AREA_ENABLED,
     CONF_AREA_FORCE_TRACK_WHEN_CRITICAL,
     CONF_AREA_ID,
+    CONF_AREA_PLUME_SENSORS,
     CONF_AREA_TRACK_ONLY_WHEN_OCCUPIED,
     CONF_AREA_VENT_OPEN_DELAY_SECONDS,
     CONF_AREAS,
@@ -1308,6 +1310,10 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
                 CONF_BINARY_SENSORS: user_input.get(CONF_BINARY_SENSORS, []),
                 CONF_CONTACT_SENSORS: user_input.get(CONF_CONTACT_SENSORS, []),
                 CONF_TEMPERATURE_SENSORS: user_input.get(CONF_TEMPERATURE_SENSORS, []),
+                CONF_AREA_PLUME_SENSORS: user_input.get(CONF_AREA_PLUME_SENSORS, []),
+                CONF_AREA_DUCT_TEMPERATURE_SENSORS: user_input.get(
+                    CONF_AREA_DUCT_TEMPERATURE_SENSORS, []
+                ),
                 CONF_SENSORS: user_input.get(CONF_SENSORS, []),
                 CONF_PREDICTIVE_ACTIVITY_ENTITIES: user_input.get(
                     CONF_PREDICTIVE_ACTIVITY_ENTITIES, []
@@ -1383,6 +1389,28 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
             default=current_area_config.get(
                 CONF_TEMPERATURE_SENSORS, area_info.get("temperature_sensors", [])
             ),
+        )] = selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN,
+                multiple=True,
+            )
+        )
+
+        # Optional plume / equipment-adjacent temperature sensors (masked during heating)
+        schema_dict[vol.Optional(
+            CONF_AREA_PLUME_SENSORS,
+            default=current_area_config.get(CONF_AREA_PLUME_SENSORS, []),
+        )] = selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN,
+                multiple=True,
+            )
+        )
+
+        # Optional duct temperature sensors (auto-discovered from vent entities if blank)
+        schema_dict[vol.Optional(
+            CONF_AREA_DUCT_TEMPERATURE_SENSORS,
+            default=current_area_config.get(CONF_AREA_DUCT_TEMPERATURE_SENSORS, []),
         )] = selector.EntitySelector(
             selector.EntitySelectorConfig(
                 domain=SENSOR_DOMAIN,

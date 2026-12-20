@@ -1767,12 +1767,111 @@ class TestPredictiveComfort:
         assert result["heating_predicted_temperature"] == 69.0
         assert coordinator.predictive_mode == PREDICTIVE_MODE_PRE_HEAT
 
-        # 71 is within the 2F margin of the 69F living room: residual heat is gone.
+        # 71 is still 2F above the 69F living room (outside tightened 1F margin).
         hass.states.async_set("sensor.office_temperature", "71")
+        await hass.async_block_till_done()
+        assert coordinator.heat_load_area_ids == {"office"}
+
+        # 70 is within the 1F margin of the 69F living room: residual heat is gone.
+        hass.states.async_set("sensor.office_temperature", "70")
         await hass.async_block_till_done()
         assert coordinator.heat_load_area_ids == set()
         assert coordinator.heat_load_cooldown_area_ids == set()
         assert coordinator._heat_load_last_active == {}
+
+        await coordinator.async_shutdown()
+
+    async def test_predictive_preheat_vetoed_when_house_warm_with_active_heat_load(
+        self,
+        hass: HomeAssistant,
+        mock_climate_service: AsyncMock,
+    ) -> None:
+        """Warm house (>= comfort_low + 0.5) vetoes pre-heat while a heat load is active."""
+        coordinator, _office_load = await self.create_office_load_coordinator(
+            hass, office_temperature="78"
+        )
+        coordinator._options["predictive_comfort_low"] = 71.0
+        coordinator._options["predictive_comfort_high"] = 74.0
+        hass.states.async_set("sensor.living_room_temperature", "71.9")
+        hass.states.async_set(
+            TEST_WEATHER,
+            "rainy",
+            {
+                "temperature": 40,
+                "forecast": [{"temperature": 35, "condition": "rainy"}],
+            },
+        )
+        await hass.async_block_till_done()
+        await coordinator.async_setup()
+        await coordinator.async_evaluate_predictive_comfort()
+
+        result = coordinator.predictive_result
+        assert result["heat_load_areas"] == ["office"]
+        assert coordinator.predictive_mode == PREDICTIVE_MODE_IDLE
+        assert any("Pre-heat skipped" in r for r in result["reasons"])
+
+        await coordinator.async_shutdown()
+
+    async def test_predictive_comfort_anchors_to_global_thermostat(
+        self,
+        hass: HomeAssistant,
+        mock_climate_service: AsyncMock,
+    ) -> None:
+        """Predictive Comfort uses GlobalVirtualThermostat targets when registered."""
+        coordinator, _office_load = await self.create_office_load_coordinator(
+            hass, office_temperature="75"
+        )
+        hass.states.async_set("sensor.living_room_temperature", "71")
+        await hass.async_block_till_done()
+        mock_global = MagicMock()
+        mock_global.effective_target_temp_low = 67.0
+        mock_global.effective_target_temp_high = 72.0
+        coordinator.global_thermostat = mock_global
+
+        await coordinator.async_setup()
+        await coordinator.async_evaluate_predictive_comfort()
+
+        assert coordinator.predictive_result["comfort_low"] == 67.0
+        assert coordinator.predictive_result["comfort_high"] == 72.0
+
+        await coordinator.async_shutdown()
+
+    async def test_duct_temperature_discovery_and_plume_masking(
+        self,
+        hass: HomeAssistant,
+        mock_climate_service: AsyncMock,
+    ) -> None:
+        """Duct sensors auto-discover by cover stem and plume sensors mask during heating."""
+        hass.states.async_set(
+            TEST_THERMOSTAT,
+            HVACMode.HEAT,
+            {"hvac_action": "heating", "target_temp_low": 70.0, "target_temp_high": 74.0},
+        )
+        hass.states.async_set("cover.room_a_vent", "open", {"current_tilt_position": 100})
+        hass.states.async_set("sensor.room_a_vent_duct_temperature", "68.5")
+        hass.states.async_set("sensor.room_a_ambient", "70.0")
+        hass.states.async_set("sensor.room_a_equipment", "74.5")
+        await hass.async_block_till_done()
+
+        coordinator = ThermostatContactSensorsCoordinator(
+            hass,
+            config_entry_id="plume_duct_entry",
+            contact_sensors=[TEST_SENSOR_1],
+            thermostat=TEST_THERMOSTAT,
+            options={},
+            areas_config={
+                "room_a": {
+                    CONF_TEMPERATURE_SENSORS: ["sensor.room_a_ambient", "sensor.room_a_equipment"],
+                    "plume_temperature_sensors": ["sensor.room_a_equipment"],
+                    "vents": ["cover.room_a_vent"],
+                },
+            },
+        )
+        await coordinator.async_setup()
+
+        assert coordinator.get_area_temp_sensors()["room_a"] == ["sensor.room_a_ambient"]
+        assert coordinator.get_area_duct_temperatures() == {"room_a": 68.5}
+        assert coordinator._plume_heat_exclude_area_ids() == {"room_a"}
 
         await coordinator.async_shutdown()
 
