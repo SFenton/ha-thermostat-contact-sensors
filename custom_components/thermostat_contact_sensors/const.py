@@ -69,10 +69,19 @@ CONF_MIN_VENTS_OPEN = "min_vents_open"
 CONF_MAX_CLOSED_VENTS = "max_closed_vents"
 CONF_VENT_OPEN_DELAY_SECONDS = "vent_open_delay_seconds"
 CONF_VENT_DEBOUNCE_SECONDS = "vent_debounce_seconds"
+CONF_SPLIT_VENT_GROUPS = "split_vent_groups"
+CONF_COUNT_UNAVAILABLE_VENTS_AS_CLOSED = "count_unavailable_vents_as_closed"
+CONF_VENT_MIN_DWELL_SECONDS = "vent_min_dwell_seconds"
+CONF_VENT_STICKY_MARGIN = "vent_sticky_margin"
+CONF_VENT_MAX_TRANSITIONS_PER_HOUR = "vent_max_transitions_per_hour"
+CONF_VENT_MAX_TRANSITIONS_PER_DAY = "vent_max_transitions_per_day"
+CONF_VENT_FAN_HARVEST_ENABLED = "vent_fan_harvest_enabled"
 
 # Vent control configuration keys (per-area overrides)
 CONF_AREA_MIN_VENTS_OPEN = "area_min_vents_open"
 CONF_AREA_VENT_OPEN_DELAY_SECONDS = "area_vent_open_delay_seconds"
+CONF_AREA_PLUME_SENSORS = "plume_temperature_sensors"
+CONF_AREA_DUCT_TEMPERATURE_SENSORS = "duct_temperature_sensors"
 
 # Per-area critical temperature override
 CONF_AREA_FORCE_TRACK_WHEN_CRITICAL = "force_track_when_critical"
@@ -116,6 +125,13 @@ DEFAULT_MIN_VENTS_OPEN = 5  # minimum number of vents that must remain open
 DEFAULT_MAX_CLOSED_VENTS = 3  # maximum number of physical vents allowed closed
 DEFAULT_VENT_OPEN_DELAY_SECONDS = 30  # seconds after occupancy before vents open
 DEFAULT_VENT_DEBOUNCE_SECONDS = 30  # seconds between vent state changes
+DEFAULT_SPLIT_VENT_GROUPS = True  # split cover groups into individual physical vents
+DEFAULT_COUNT_UNAVAILABLE_VENTS_AS_CLOSED = True  # unavailable vents consume closed budget
+DEFAULT_VENT_MIN_DWELL_SECONDS = 600  # 10 min dwell for discretionary vent swaps
+DEFAULT_VENT_STICKY_MARGIN = 1.0  # degrees margin to displace a closed vent
+DEFAULT_VENT_MAX_TRANSITIONS_PER_HOUR = 10  # per-vent hourly wear cap
+DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY = 40  # per-vent daily wear cap
+DEFAULT_VENT_FAN_HARVEST_ENABLED = True  # free cooling via continuous blower when HVAC off
 DEFAULT_AWAY_HEAT_TEMP_DIFF = -3.0  # degrees to lower heat target when away
 DEFAULT_AWAY_COOL_TEMP_DIFF = 3.0  # degrees to raise cool target when away
 DEFAULT_VACATION_MODE_ENTITY = "input_boolean.vacation_mode"
@@ -150,11 +166,10 @@ DEFAULT_PREDICTIVE_EVALUATION_INTERVAL = 15
 
 # Heat-load cooldown: after a room's heat load turns off, the room keeps being
 # treated as heat-loaded until it is back within this margin of the rest of the
-# house, or until the maximum hold elapses. Values come from measured office
-# cooldowns (normally ~0.9°F above the house; 60-320 min to converge).
-HEAT_LOAD_COOLDOWN_MAX_MINUTES = 360
-HEAT_LOAD_COOLDOWN_MARGIN_F = 2.0
-HEAT_LOAD_COOLDOWN_MARGIN_C = 1.1
+# house, or until the maximum hold elapses.
+HEAT_LOAD_COOLDOWN_MAX_MINUTES = 90
+HEAT_LOAD_COOLDOWN_MARGIN_F = 1.0
+HEAT_LOAD_COOLDOWN_MARGIN_C = 0.6
 HEAT_LOAD_STORAGE_VERSION = 1
 HEAT_LOAD_SAVE_INTERVAL_SECONDS = 300
 DEFAULT_PREDICTIVE_MIN_ADJUSTMENT_INTERVAL = 45

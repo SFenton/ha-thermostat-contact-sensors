@@ -2520,3 +2520,394 @@ class TestUnavailableVentRetry:
         assert control_state.area_states["room_c"].vents[0].should_be_open is True
         assert control_state.area_states["room_d"].vents[0].should_be_open is True
         assert control_state.vents_should_be_open == 3
+
+
+class TestPhase1VentControls:
+    """Tests for Phase 1 vent splitting, unavailable accounting, HEAT_EXCLUDE, wear caps, and S2 fan harvest."""
+
+    @pytest.fixture
+    def hass(self):
+        return create_mock_hass()
+
+    def test_split_vent_groups_splits_member_covers(self, hass):
+        """With split_vent_groups=True, cover groups split into individual member covers."""
+        controller = VentController(
+            hass,
+            min_vents_open=2,
+            max_closed_vents=1,
+            vent_debounce_seconds=0,
+            split_vent_groups=True,
+        )
+
+        def get_state(entity_id):
+            state = MagicMock()
+            state.state = STATE_OPEN
+            state.attributes = {"current_tilt_position": 100}
+            if entity_id == "cover.room_a_vents":
+                state.attributes[ATTR_ENTITY_ID] = [
+                    "cover.room_a_1",
+                    "cover.room_a_2",
+                ]
+            return state
+
+        hass.states.get.side_effect = get_state
+
+        control_state = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vents"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=76.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            heat_load_area_ids={"room_a"},
+            now=datetime.now(),
+        )
+
+        room_a_vents = control_state.area_states["room_a"].vents
+        assert [v.entity_id for v in room_a_vents] == [
+            "cover.room_a_1",
+            "cover.room_a_2",
+        ]
+        # Only 1 closed vent allowed out of 3 -> 1 room_a vent closes, 1 stays open!
+        assert control_state.total_vents == 3
+        assert control_state.closed_vents == 1
+        assert sum(1 for v in room_a_vents if not v.should_be_open) == 1
+
+    def test_unavailable_vents_consume_closed_budget_and_emit_no_commands(self, hass):
+        """Unavailable vents consume closed budget first and never emit cover commands."""
+        controller = VentController(
+            hass,
+            min_vents_open=2,
+            max_closed_vents=2,
+            vent_debounce_seconds=0,
+            count_unavailable_as_closed=True,
+        )
+
+        def get_state(entity_id):
+            state = MagicMock()
+            if entity_id == "cover.room_d_vent":
+                state.state = STATE_UNAVAILABLE
+                state.attributes = {}
+            else:
+                state.state = STATE_OPEN
+                state.attributes = {"current_tilt_position": 100}
+            return state
+
+        hass.states.get.side_effect = get_state
+
+        control_state = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_d": ["cover.room_d_vent"],
+                "room_a": ["cover.room_a_vent"],
+                "room_c": ["cover.room_c_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=76.0,
+                    target_temp_low=70.0,
+                ),
+                "room_c": RoomTemperatureState(
+                    area_id="room_c",
+                    area_name="Room C",
+                    determining_temperature=74.0,
+                    target_temp_low=70.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            heat_load_area_ids={"room_a", "room_c"},
+            now=datetime.now(),
+        )
+
+        assert control_state.unavailable_vents == 1
+        assert control_state.closed_vents == 2  # room_d (offline) + room_a (1 responsive)
+        assert control_state.vents_should_be_open == 2
+        assert all(cmd[0] != "cover.room_d_vent" for cmd in control_state.pending_commands)
+        assert control_state.area_states["room_a"].vents[0].should_be_open is False
+        assert control_state.area_states["room_c"].vents[0].should_be_open is True
+
+    def test_heat_exclude_beats_excluded_rooms_and_floor_protect_forces_open(self, hass):
+        """HEAT_EXCLUDE closes ahead of excluded areas; FOCUS_FLOOR_PROTECT forces open when cold."""
+        controller = VentController(
+            hass,
+            min_vents_open=2,
+            max_closed_vents=1,
+            vent_debounce_seconds=0,
+        )
+
+        def get_state(_entity_id):
+            state = MagicMock()
+            state.state = STATE_OPEN
+            state.attributes = {"current_tilt_position": 100}
+            return state
+
+        hass.states.get.side_effect = get_state
+        now = datetime.now()
+
+        # 1. Active heat-loaded room_a (75F) closes ahead of excluded room_c
+        state_warm = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vent"],
+                "room_c": ["cover.room_c_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[
+                AreaOccupancyState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    binary_sensors=[],
+                    sensors=[],
+                )
+            ],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=75.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            excluded_area_ids={"room_c"},
+            heat_load_area_ids={"room_a"},
+            now=now,
+        )
+        assert state_warm.area_states["room_a"].vents[0].should_be_open is False
+        assert state_warm.area_states["room_c"].vents[0].should_be_open is True
+
+        # 2. If room_a drops below area_low - unoccupied_heating_threshold (70 - 3 = 67), FOCUS_FLOOR_PROTECT forces open
+        state_cold = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vent"],
+                "room_c": ["cover.room_c_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=66.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            excluded_area_ids={"room_c"},
+            heat_load_area_ids={"room_a"},
+            unoccupied_heating_threshold=3.0,
+            now=now + timedelta(minutes=15),
+        )
+        assert state_cold.area_states["room_a"].vents[0].should_be_open is True
+        assert state_cold.area_states["room_c"].vents[0].should_be_open is False
+
+    def test_per_area_target_temp_drives_vent_priority(self, hass):
+        """A room with a lower per-room heat target closes ahead of a room with higher target."""
+        controller = VentController(
+            hass,
+            min_vents_open=2,
+            max_closed_vents=1,
+            vent_debounce_seconds=0,
+        )
+
+        def get_state(_entity_id):
+            state = MagicMock()
+            state.state = STATE_OPEN
+            state.attributes = {"current_tilt_position": 100}
+            return state
+
+        hass.states.get.side_effect = get_state
+
+        control_state = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vent"],
+                "room_c": ["cover.room_c_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                # Same 71F temp, but room_a wants 67F while room_c wants 72F!
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=71.0,
+                    target_temp_low=67.0,
+                    target_temp_high=71.0,
+                ),
+                "room_c": RoomTemperatureState(
+                    area_id="room_c",
+                    area_name="Room C",
+                    determining_temperature=71.0,
+                    target_temp_low=72.0,
+                    target_temp_high=76.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=69.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            now=datetime.now(),
+        )
+        assert control_state.area_states["room_a"].vents[0].should_be_open is False
+        assert control_state.area_states["room_c"].vents[0].should_be_open is True
+
+    def test_s2_fan_harvest_and_immediate_heating_reclose(self, hass):
+        """S2 opens a closed warm room's vent on off/fan with cool duct and immediately re-closes on heating."""
+        controller = VentController(
+            hass,
+            min_vents_open=1,
+            max_closed_vents=1,
+            vent_debounce_seconds=0,
+            min_dwell_seconds=600,
+            fan_harvest_enabled=True,
+        )
+        vent_states = {
+            "cover.room_a_vent": STATE_CLOSED,
+            "cover.room_b_vent": STATE_OPEN,
+        }
+
+        def get_state(entity_id):
+            state = MagicMock()
+            state.state = vent_states[entity_id]
+            state.attributes = {
+                "current_tilt_position": 100 if vent_states[entity_id] == STATE_OPEN else 0
+            }
+            return state
+
+        hass.states.get.side_effect = get_state
+        now = datetime.now()
+
+        # 1. Thermostat OFF + continuous fan + cool duct (68F) + warm room_a (73.5F, heat-excluded) -> fan harvest opens!
+        harvest_state = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=73.5,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.OFF,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            heat_load_area_ids={"room_a"},
+            physical_hvac_mode=HVACMode.OFF,
+            hvac_action="fan",
+            area_duct_temperatures={"room_a": 68.0},
+            now=now,
+        )
+        assert harvest_state.fan_harvest_vents == 1
+        assert harvest_state.area_states["room_a"].vents[0].should_be_open is True
+        assert ("cover.room_a_vent", True, harvest_state.area_states["room_a"].vents[0].open_reason) in harvest_state.pending_commands
+
+        # Simulate vent opened 60s ago (still inside 600s dwell window)
+        vent_states["cover.room_a_vent"] = STATE_OPEN
+        controller._last_command_times["cover.room_a_vent"] = now
+
+        # 2. Furnace starts heating 60s later -> mode-edge closure bypasses dwell immediately!
+        heat_state = controller.evaluate_all_vents(
+            area_vent_configs={
+                "room_a": ["cover.room_a_vent"],
+                "room_b": ["cover.room_b_vent"],
+            },
+            active_areas=[],
+            occupied_areas=[],
+            room_temp_states={
+                "room_a": RoomTemperatureState(
+                    area_id="room_a",
+                    area_name="Room A",
+                    determining_temperature=75.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+                "room_b": RoomTemperatureState(
+                    area_id="room_b",
+                    area_name="Room B",
+                    determining_temperature=68.0,
+                    target_temp_low=70.0,
+                    target_temp_high=74.0,
+                ),
+            },
+            hvac_mode=HVACMode.HEAT,
+            target_temp_low=70.0,
+            target_temp_high=74.0,
+            heat_load_area_ids={"room_a"},
+            physical_hvac_mode=HVACMode.HEAT,
+            hvac_action="heating",
+            area_duct_temperatures={"room_a": 95.0},
+            now=now + timedelta(seconds=60),
+        )
+        assert heat_state.area_states["room_a"].vents[0].should_be_open is False
+        assert any(cmd[0] == "cover.room_a_vent" and cmd[1] is False for cmd in heat_state.pending_commands)

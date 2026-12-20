@@ -7,6 +7,7 @@ to set both heating and cooling target temperatures for each area.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -670,31 +671,43 @@ class GlobalVirtualThermostat(CoordinatorEntity, RestoreEntity, ClimateEntity):
 
     @callback
     def async_recalculate_from_areas(self) -> None:
-        """Recalculate global targets from area thermostats.
-        
-        Global heating = MAX of all area heating targets
-        Global cooling = MIN of all area cooling targets
+        """Recalculate global baseline from area thermostats using strict majority.
+
+        Adopts a target value only when strictly more than half of all areas share
+        that exact value. This lets whole-home fan-out updates (setting all rooms)
+        sync the global baseline cleanly while keeping individual per-room overrides
+        isolated from the house baseline.
         """
         coordinator: ThermostatContactSensorsCoordinator = self.coordinator
 
         if not hasattr(coordinator, "area_thermostats") or not coordinator.area_thermostats:
             return
 
-        heat_targets = []
-        cool_targets = []
+        area_thermostats = list(coordinator.area_thermostats.values())
+        total_areas = len(area_thermostats)
+        heat_counts = Counter(
+            round(float(t.target_temperature_low), 1) for t in area_thermostats
+        )
+        cool_counts = Counter(
+            round(float(t.target_temperature_high), 1) for t in area_thermostats
+        )
 
-        for area_thermostat in coordinator.area_thermostats.values():
-            heat_targets.append(area_thermostat.target_temperature_low)
-            cool_targets.append(area_thermostat.target_temperature_high)
+        new_heat = self._target_temp_low
+        if heat_counts:
+            top_heat, top_heat_count = heat_counts.most_common(1)[0]
+            if top_heat_count * 2 > total_areas:
+                new_heat = top_heat
 
-        if heat_targets:
-            new_heat = max(heat_targets)
+        new_cool = self._target_temp_high
+        if cool_counts:
+            top_cool, top_cool_count = cool_counts.most_common(1)[0]
+            if top_cool_count * 2 > total_areas:
+                new_cool = top_cool
+
+        if new_heat <= new_cool:
             if new_heat != self._target_temp_low:
                 self._target_temp_low = new_heat
                 _LOGGER.debug("Global heat target updated to %s", self._target_temp_low)
-
-        if cool_targets:
-            new_cool = min(cool_targets)
             if new_cool != self._target_temp_high:
                 self._target_temp_high = new_cool
                 _LOGGER.debug("Global cool target updated to %s", self._target_temp_high)
@@ -716,59 +729,24 @@ class GlobalVirtualThermostat(CoordinatorEntity, RestoreEntity, ClimateEntity):
         await coordinator.async_update_thermostat_and_vents()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperatures and propagate to area thermostats.
-        
-        Propagation logic ensures display consistency:
-        - Heat: If new global heat < area's heat, lower that area (ceiling behavior)
-        - Cool: If new global cool > area's cool, raise that area (floor behavior)
-        
-        This ensures when you lower the displayed heat or raise the displayed cool,
-        the outlier areas are brought in line and the display reflects your setting.
+        """Set new global target temperatures and propagate to all area thermostats.
+
+        Propagates requested heating and/or cooling bounds bidirectionally to every
+        area thermostat so global dials can both raise and lower targets across the
+        whole home.
         """
-        new_low = kwargs.get("target_temp_low")
-        new_high = kwargs.get("target_temp_high")
+        raw_low = kwargs.get("target_temp_low")
+        raw_high = kwargs.get("target_temp_high")
+
+        new_low = float(raw_low) if raw_low is not None else None
+        new_high = float(raw_high) if raw_high is not None else None
 
         coordinator: ThermostatContactSensorsCoordinator = self.coordinator
 
         if new_low is not None:
-            new_low = float(new_low)
             self._target_temp_low = new_low
-
-            # If global heat is lower than an area's heat, lower that area
-            # This ensures display consistency (display shows MAX, so lower outliers)
-            if hasattr(coordinator, "area_thermostats"):
-                for area_id, area_thermostat in coordinator.area_thermostats.items():
-                    if area_thermostat.target_temperature_low > new_low:
-                        _LOGGER.debug(
-                            "Lowering %s heat target from %s to %s",
-                            area_id, area_thermostat.target_temperature_low, new_low
-                        )
-                        # Use _from_global=True to prevent infinite loop
-                        await area_thermostat.async_set_temperature(
-                            _from_global=True,
-                            target_temp_low=new_low,
-                            target_temp_high=area_thermostat.target_temperature_high,
-                        )
-
         if new_high is not None:
-            new_high = float(new_high)
             self._target_temp_high = new_high
-
-            # If global cool is higher than an area's cool, raise that area
-            # This ensures display consistency (display shows MIN, so raise outliers)
-            if hasattr(coordinator, "area_thermostats"):
-                for area_id, area_thermostat in coordinator.area_thermostats.items():
-                    if area_thermostat.target_temperature_high < new_high:
-                        _LOGGER.debug(
-                            "Raising %s cool target from %s to %s",
-                            area_id, area_thermostat.target_temperature_high, new_high
-                        )
-                        # Use _from_global=True to prevent infinite loop
-                        await area_thermostat.async_set_temperature(
-                            _from_global=True,
-                            target_temp_low=area_thermostat.target_temperature_low,
-                            target_temp_high=new_high,
-                        )
 
         # Validate that low <= high
         if self._target_temp_low > self._target_temp_high:
@@ -779,16 +757,54 @@ class GlobalVirtualThermostat(CoordinatorEntity, RestoreEntity, ClimateEntity):
             self._target_temp_low, self._target_temp_high = (
                 self._target_temp_high, self._target_temp_low
             )
+            if new_low is not None and new_high is not None:
+                new_low, new_high = self._target_temp_low, self._target_temp_high
 
-        # Recalculate from areas to ensure display consistency
-        # This makes "wrong direction" operations (raise heat, lower cool) into no-ops
-        # that visually snap back to the actual MAX(heat)/MIN(cool)
-        self.async_recalculate_from_areas()
+        if hasattr(coordinator, "area_thermostats"):
+            for area_id, area_thermostat in coordinator.area_thermostats.items():
+                area_low = (
+                    new_low
+                    if new_low is not None
+                    else area_thermostat.target_temperature_low
+                )
+                area_high = (
+                    new_high
+                    if new_high is not None
+                    else area_thermostat.target_temperature_high
+                )
+                if area_low > area_high:
+                    if new_low is not None and new_high is None:
+                        area_high = area_low
+                    elif new_high is not None and new_low is None:
+                        area_low = area_high
+                    else:
+                        area_low, area_high = area_high, area_low
+
+                if (
+                    area_low != area_thermostat.target_temperature_low
+                    or area_high != area_thermostat.target_temperature_high
+                ):
+                    _LOGGER.debug(
+                        "Updating %s targets from global: heat=%s, cool=%s",
+                        area_id,
+                        area_low,
+                        area_high,
+                    )
+                    # Use _from_global=True to prevent infinite loop
+                    await area_thermostat.async_set_temperature(
+                        _from_global=True,
+                        target_temp_low=area_low,
+                        target_temp_high=area_high,
+                    )
+
+        self.async_write_ha_state()
 
         _LOGGER.info(
             "Global thermostat targets updated: heat=%s, cool=%s",
             self._target_temp_low, self._target_temp_high
         )
+        if coordinator.predictive_comfort_enabled:
+            await coordinator.async_evaluate_predictive_comfort()
         await coordinator.async_update_thermostat_and_vents()
 
     @property
@@ -807,12 +823,24 @@ class GlobalVirtualThermostat(CoordinatorEntity, RestoreEntity, ClimateEntity):
 
             # Show individual area targets (base/home values)
             area_targets = {}
+            overridden_areas = {}
             for area_id, area_thermostat in coordinator.area_thermostats.items():
+                heat = area_thermostat.target_temperature_low
+                cool = area_thermostat.target_temperature_high
                 area_targets[area_id] = {
-                    "heat": area_thermostat.target_temperature_low,
-                    "cool": area_thermostat.target_temperature_high,
+                    "heat": heat,
+                    "cool": cool,
                 }
+                if (
+                    round(float(heat), 1) != round(float(self._target_temp_low), 1)
+                    or round(float(cool), 1) != round(float(self._target_temp_high), 1)
+                ):
+                    overridden_areas[area_id] = {
+                        "heat": heat,
+                        "cool": cool,
+                    }
             attrs["area_targets"] = area_targets
+            attrs["overridden_areas"] = overridden_areas
 
         # Away mode attributes
         if coordinator.away_mode_configured:

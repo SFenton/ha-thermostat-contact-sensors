@@ -121,6 +121,8 @@ class RoomTemperatureState:
 
     # Target temperature for distance calculations
     target_temperature: float | None = None
+    target_temp_low: float | None = None
+    target_temp_high: float | None = None
 
     @property
     def has_valid_readings(self) -> bool:
@@ -476,19 +478,29 @@ def determine_rooms_need_mode(
     need_heat = False
     need_cool = False
 
-    # Comfort thresholds for active rooms
-    heat_threshold = target_temp_low - deadband
-    cool_threshold = target_temp_high + deadband
-
-    # Critical thresholds for inactive rooms (mode-independent)
-    heat_critical_threshold = target_temp_low - heating_critical_offset
-    cool_critical_threshold = target_temp_high + cooling_critical_offset
-
     for room_state in room_states.values():
         if room_state.determining_temperature is None:
             continue
 
         temp = room_state.determining_temperature
+        room_low = (
+            room_state.target_temp_low
+            if room_state.target_temp_low is not None
+            else target_temp_low
+        )
+        room_high = (
+            room_state.target_temp_high
+            if room_state.target_temp_high is not None
+            else target_temp_high
+        )
+
+        # Comfort thresholds for active rooms
+        heat_threshold = room_low - deadband
+        cool_threshold = room_high + deadband
+
+        # Critical thresholds for inactive rooms (mode-independent)
+        heat_critical_threshold = room_low - heating_critical_offset
+        cool_critical_threshold = room_high + cooling_critical_offset
 
         # For active rooms, check against comfort thresholds
         if room_state.is_active:
@@ -1067,6 +1079,8 @@ class ThermostatController:
             area_id=area.area_id,
             area_name=area.area_name,
             temperature_sensors=temperature_sensors,
+            target_temp_low=target_temp_low,
+            target_temp_high=target_temp_high,
         )
         temperature_unit = infer_temperature_unit_from_targets(
             target_temp,
@@ -1248,6 +1262,8 @@ class ThermostatController:
             area_name=area.area_name,
             temperature_sensors=temperature_sensors,
             is_active=False,  # This method is for inactive rooms
+            target_temp_low=target_temp_low,
+            target_temp_high=target_temp_high,
         )
         temperature_unit = infer_temperature_unit_from_targets(
             target_temp,
@@ -1606,16 +1622,21 @@ class ThermostatController:
         self_heated_area_ids = (
             heat_load_area_ids if inferred_mode == HVACMode.HEAT else set()
         )
-        heat_need_threshold = (
-            (target_temp_low or target_temp or 70.0) - self._temperature_deadband
-        )
         cooling_ignored_area_ids: set[str] = set()
 
         def ignores_cooling_demand(area_id: str, room_state: RoomTemperatureState) -> bool:
             """Return whether a room's non-heat demand comes only from its heat load."""
             if area_id not in self_heated_area_ids or not room_state.sensor_readings:
                 return False
-            return min(room_state.sensor_readings.values()) >= heat_need_threshold
+            room_heat_threshold = (
+                (
+                    room_state.target_temp_low
+                    if room_state.target_temp_low is not None
+                    else (target_temp_low or target_temp or 70.0)
+                )
+                - self._temperature_deadband
+            )
+            return min(room_state.sensor_readings.values()) >= room_heat_threshold
 
         # Determine evaluation HVAC mode
         # If thermostat is off or unavailable, use the inferred mode for evaluation.
@@ -1834,7 +1855,12 @@ class ThermostatController:
         active_room_above_cool_target = any(
             room_state.is_active
             and room_state.sensor_readings
-            and max(room_state.sensor_readings.values()) > effective_target_high
+            and max(room_state.sensor_readings.values())
+            > (
+                room_state.target_temp_high
+                if room_state.target_temp_high is not None
+                else effective_target_high
+            )
             for area_id, room_state in rooms_for_mode_check.items()
             if area_id not in heat_load_area_ids
         )
