@@ -1836,42 +1836,66 @@ class TestPredictiveComfort:
 
         await coordinator.async_shutdown()
 
-    async def test_duct_temperature_discovery_and_plume_masking(
+    async def test_plume_masking_during_heating_without_heat_exclude(
         self,
         hass: HomeAssistant,
         mock_climate_service: AsyncMock,
     ) -> None:
-        """Duct sensors auto-discover by cover stem and plume sensors mask during heating."""
+        """Plume sensors are masked during heating + 15m cooldown without heat-excluding the room."""
         hass.states.async_set(
             TEST_THERMOSTAT,
             HVACMode.HEAT,
             {"hvac_action": "heating", "target_temp_low": 70.0, "target_temp_high": 74.0},
         )
         hass.states.async_set("cover.room_a_vent", "open", {"current_tilt_position": 100})
-        hass.states.async_set("sensor.room_a_vent_duct_temperature", "68.5")
-        hass.states.async_set("sensor.room_a_ambient", "70.0")
-        hass.states.async_set("sensor.room_a_equipment", "74.5")
+        hass.states.async_set("cover.room_b_vent", "open", {"current_tilt_position": 100})
+        hass.states.async_set("sensor.room_a_ambient", "69.0")
+        hass.states.async_set("sensor.room_a_duct_wall", "75.5")
+        hass.states.async_set("sensor.room_b_ambient", "70.5")
         await hass.async_block_till_done()
 
         coordinator = ThermostatContactSensorsCoordinator(
             hass,
-            config_entry_id="plume_duct_entry",
+            config_entry_id="plume_mask_entry",
             contact_sensors=[TEST_SENSOR_1],
             thermostat=TEST_THERMOSTAT,
-            options={},
+            options={"min_vents_open": 1, "max_closed_vents": 1},
             areas_config={
                 "room_a": {
-                    CONF_TEMPERATURE_SENSORS: ["sensor.room_a_ambient", "sensor.room_a_equipment"],
-                    "plume_temperature_sensors": ["sensor.room_a_equipment"],
+                    CONF_TEMPERATURE_SENSORS: ["sensor.room_a_ambient", "sensor.room_a_duct_wall"],
+                    "plume_temperature_sensors": ["sensor.room_a_duct_wall"],
                     "vents": ["cover.room_a_vent"],
+                },
+                "room_b": {
+                    CONF_TEMPERATURE_SENSORS: ["sensor.room_b_ambient"],
+                    "vents": ["cover.room_b_vent"],
                 },
             },
         )
         await coordinator.async_setup()
 
+        # Plume sensor is masked during heating, leaving true ambient sensor (69.0°F)
         assert coordinator.get_area_temp_sensors()["room_a"] == ["sensor.room_a_ambient"]
-        assert coordinator.get_area_duct_temperatures() == {"room_a": 68.5}
-        assert coordinator._plume_heat_exclude_area_ids() == {"room_a"}
+        # Room A (69.0°F) stays open and is NOT heat-excluded just because its duct-adjacent sensor is 75.5°F
+        vent_state = await coordinator.async_update_vents()
+        assert vent_state is not None
+        assert vent_state.area_states["room_a"].vents[0].should_be_open is True
+        assert vent_state.area_states["room_b"].vents[0].should_be_open is False
+
+        # Once heating stops, plume remains masked for 15m cooldown then unmasks
+        hass.states.async_set(
+            TEST_THERMOSTAT,
+            HVACMode.HEAT,
+            {"hvac_action": "idle", "target_temp_low": 70.0, "target_temp_high": 74.0},
+        )
+        await hass.async_block_till_done()
+        assert coordinator.get_area_temp_sensors()["room_a"] == ["sensor.room_a_ambient"]
+
+        coordinator._last_heating_end_time = dt_util.utcnow() - timedelta(minutes=16)
+        assert coordinator.get_area_temp_sensors()["room_a"] == [
+            "sensor.room_a_ambient",
+            "sensor.room_a_duct_wall",
+        ]
 
         await coordinator.async_shutdown()
 

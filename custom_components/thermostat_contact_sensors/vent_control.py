@@ -32,9 +32,6 @@ IGNORED_ROOM_PRIORITY_PENALTY = 6000.0
 HEAT_EXCLUDE_PRIORITY_PENALTY = 12000.0
 HEAT_LOAD_EXCLUDE_EXTRA_PENALTY = 2000.0
 HEAT_EXCLUDE_TEMP_OVERAGE_MARGIN = 1.5
-FAN_HARVEST_MIN_DELTA = 2.0
-FAN_HARVEST_RELEASE_DELTA = 1.0
-FAN_HARVEST_MAX_OPENINGS_PER_HOUR = 2
 DAILY_SAFETY_TRANSITION_RESERVE = 4
 
 # Service names for tilt control
@@ -85,7 +82,6 @@ class VentControlState:
     closed_vents: int = 0
     unavailable_vents: int = 0
     ignored_closed_vents: int = 0
-    fan_harvest_vents: int = 0
     effective_min_vents_open: int = 0
     max_closed_vents: int | None = None
     safety_budget_exceeded: bool = False
@@ -260,7 +256,6 @@ class VentController:
         sticky_margin: float = 0.0,
         max_transitions_per_hour: int | None = None,
         max_transitions_per_day: int | None = None,
-        fan_harvest_enabled: bool = False,
     ) -> None:
         """Initialize the vent controller.
 
@@ -276,7 +271,6 @@ class VentController:
             sticky_margin: Temperature-equivalent hysteresis margin to keep a closed vent closed.
             max_transitions_per_hour: Optional hourly wear cap for discretionary commands.
             max_transitions_per_day: Optional daily wear cap (reserves safety slots).
-            fan_harvest_enabled: Enable free cooling harvest during HVAC off + fan action.
         """
         self.hass = hass
         self._min_vents_open = self._normalize_vent_count(min_vents_open)
@@ -297,15 +291,12 @@ class VentController:
             if max_transitions_per_day is not None
             else None
         )
-        self._fan_harvest_enabled = bool(fan_harvest_enabled)
 
         # Track last command time per vent for debouncing
         self._last_command_times: dict[str, datetime] = {}
 
-        # Track transition timestamps per vent for wear caps and fan harvest throttling
+        # Track transition timestamps per vent for wear caps
         self._transition_history: dict[str, list[datetime]] = {}
-        self._fan_harvest_history: dict[str, list[datetime]] = {}
-        self._fan_harvest_active_vents: set[str] = set()
 
         # Track pending commands that haven't been confirmed
         # Maps entity_id -> (desired_state, command_time, retry_count)
@@ -524,20 +515,6 @@ class VentController:
             area_high if area_high is not None else global_high,
         )
 
-    @staticmethod
-    def _compute_fan_harvest_target(
-        area_low: float | None,
-        area_high: float | None,
-    ) -> float | None:
-        """Compute dynamic free-cooling harvest target anchored to room targets."""
-        if area_low is not None and area_high is not None:
-            return min(area_high - 1.0, max(area_low + 2.5, area_high - 2.0))
-        if area_high is not None:
-            return area_high - 2.0
-        if area_low is not None:
-            return area_low + 2.5
-        return None
-
     def _prune_timestamps(
         self,
         history: list[datetime],
@@ -603,33 +580,6 @@ class VentController:
                 return False, f"Discretionary daily wear cap reached ({len(day_hist)}/{discretionary_cap})"
 
         return True, "Discretionary command permitted"
-
-    def _can_start_fan_harvest(self, entity_id: str, now: datetime) -> bool:
-        """Check per-vent fan-harvest rate limit and daily wear reserve."""
-        harvest_hist = self._prune_timestamps(
-            self._fan_harvest_history.get(entity_id, []),
-            now,
-            timedelta(hours=1),
-        )
-        self._fan_harvest_history[entity_id] = harvest_hist
-        if len(harvest_hist) >= FAN_HARVEST_MAX_OPENINGS_PER_HOUR:
-            return False
-
-        if self._max_transitions_per_day is not None:
-            day_hist = self._prune_timestamps(
-                self._transition_history.get(entity_id, []),
-                now,
-                timedelta(hours=24),
-            )
-            self._transition_history[entity_id] = day_hist
-            discretionary_cap = max(
-                1,
-                self._max_transitions_per_day - DAILY_SAFETY_TRANSITION_RESERVE,
-            )
-            if len(day_hist) >= discretionary_cap:
-                return False
-
-        return True
 
     def get_vent_current_state(self, entity_id: str) -> bool:
         """Get the current open/closed state of a vent.
@@ -1062,11 +1012,8 @@ class VentController:
         excluded_area_ids: set[str] | None = None,
         predictive_hvac_mode: HVACMode | None = None,
         heat_load_area_ids: set[str] | None = None,
-        heat_exclude_area_ids: set[str] | None = None,
         unoccupied_heating_threshold: float = 3.0,
-        physical_hvac_mode: HVACMode | None = None,
         hvac_action: str | None = None,
-        area_duct_temperatures: dict[str, float] | None = None,
         now: datetime | None = None,
     ) -> VentControlState:
         """Evaluate all vents and determine which should be open.
@@ -1117,8 +1064,6 @@ class VentController:
         force_track_when_critical_area_ids = force_track_when_critical_area_ids or set()
         excluded_area_ids = excluded_area_ids or set()
         heat_load_area_ids = set(heat_load_area_ids or ())
-        explicit_heat_exclude_area_ids = set(heat_exclude_area_ids or ())
-        area_duct_temperatures = area_duct_temperatures or {}
 
         # Determine HEAT_EXCLUDE and FOCUS_FLOOR_PROTECT areas dynamically from
         # each room's own target_temp_low (falling back to global target_temp_low).
@@ -1135,10 +1080,7 @@ class VentController:
                 area_low, area_high = self._resolve_area_targets(
                     temp_state, target_temp_low, target_temp_high
                 )
-                is_heat_source_room = (
-                    area_id in heat_load_area_ids
-                    or area_id in explicit_heat_exclude_area_ids
-                )
+                is_heat_source_room = area_id in heat_load_area_ids
                 if (
                     is_heat_source_room
                     and temp is not None
@@ -1322,80 +1264,17 @@ class VentController:
             excluded_area_ids=excluded_area_ids,
         )
 
-        # S2: Continuous blower free-cooling harvest when physical HVAC is OFF
-        # and the blower fan is circulating cooler return air through the ducts.
-        fan_harvest_active = (
-            self._fan_harvest_enabled
-            and physical_hvac_mode == HVACMode.OFF
-            and hvac_action == "fan"
-        )
-        if not fan_harvest_active:
-            self._fan_harvest_active_vents.clear()
-        else:
-            for area_id, area_state in control_state.area_states.items():
-                if area_id not in effective_heat_exclude_area_ids:
-                    continue
-                duct_temp = area_duct_temperatures.get(area_id)
-                room_temp = area_state.determining_temperature
-                if duct_temp is None or room_temp is None:
-                    continue
-                temp_state = room_temp_states.get(area_id)
-                area_low, area_high = self._resolve_area_targets(
-                    temp_state, target_temp_low, target_temp_high
-                )
-                harvest_target = self._compute_fan_harvest_target(area_low, area_high)
-                if harvest_target is None:
-                    continue
-                max_duct_temp = (area_high + 2.0) if area_high is not None else 78.0
-
-                for vent in area_state.vents:
-                    if vent.is_unavailable or vent.entity_id in unresponsive_vents:
-                        continue
-                    if vent.should_be_open:
-                        continue
-
-                    was_harvesting = vent.entity_id in self._fan_harvest_active_vents
-                    if was_harvesting:
-                        should_release = (
-                            duct_temp >= room_temp - FAN_HARVEST_RELEASE_DELTA
-                            or room_temp <= harvest_target - 1.5
-                            or duct_temp > max_duct_temp
-                        )
-                        if not should_release:
-                            vent.should_be_open = True
-                            vent.open_reason = (
-                                f"Fan free cooling (duct {duct_temp:.1f}° < room {room_temp:.1f}°)"
-                            )
-                        else:
-                            self._fan_harvest_active_vents.discard(vent.entity_id)
-                    else:
-                        can_harvest = (
-                            duct_temp <= room_temp - FAN_HARVEST_MIN_DELTA
-                            and duct_temp <= max_duct_temp
-                            and room_temp >= harvest_target - 0.5
-                            and self._can_start_fan_harvest(vent.entity_id, now)
-                        )
-                        if can_harvest:
-                            vent.should_be_open = True
-                            vent.open_reason = (
-                                f"Fan free cooling (duct {duct_temp:.1f}° < room {room_temp:.1f}°)"
-                            )
-                            self._fan_harvest_active_vents.add(vent.entity_id)
-
         # Calculate final count
         control_state.vents_should_be_open = 0
         control_state.closed_vents = 0
         control_state.unavailable_vents = 0
         control_state.ignored_closed_vents = 0
-        control_state.fan_harvest_vents = 0
         for area_state in control_state.area_states.values():
             for vent in area_state.vents:
                 if vent.is_unavailable:
                     control_state.unavailable_vents += vent.member_count
                 if vent.should_be_open:
                     control_state.vents_should_be_open += vent.member_count
-                    if vent.entity_id in self._fan_harvest_active_vents:
-                        control_state.fan_harvest_vents += vent.member_count
                 else:
                     control_state.closed_vents += vent.member_count
                     if area_state.area_id in excluded_area_ids:
@@ -1540,14 +1419,6 @@ class VentController:
                 )
                 history.append(now)
                 self._transition_history[entity_id] = history
-                if should_open and entity_id in self._fan_harvest_active_vents:
-                    harvest_history = self._prune_timestamps(
-                        self._fan_harvest_history.get(entity_id, []),
-                        now,
-                        timedelta(hours=1),
-                    )
-                    harvest_history.append(now)
-                    self._fan_harvest_history[entity_id] = harvest_history
                 
                 # Track this command for confirmation
                 retry_count = 0
@@ -1605,7 +1476,6 @@ class VentController:
             "closed_vents": control_state.closed_vents,
             "unavailable_vents": control_state.unavailable_vents,
             "ignored_closed_vents": control_state.ignored_closed_vents,
-            "fan_harvest_vents": control_state.fan_harvest_vents,
             "min_vents_required": self._min_vents_open,
             "effective_min_vents_open": control_state.effective_min_vents_open,
             "max_closed_min_vents_open": self.max_closed_min_vents_open(

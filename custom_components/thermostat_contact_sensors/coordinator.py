@@ -36,7 +36,6 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_AREA_DUCT_TEMPERATURE_SENSORS,
     CONF_AREA_ENABLED,
     CONF_AREA_FORCE_TRACK_WHEN_CRITICAL,
     CONF_AREA_PLUME_SENSORS,
@@ -97,7 +96,6 @@ from .const import (
     CONF_UNOCCUPIED_HEATING_THRESHOLD,
     CONF_VACATION_MODE_ENTITY,
     CONF_VENT_DEBOUNCE_SECONDS,
-    CONF_VENT_FAN_HARVEST_ENABLED,
     CONF_VENT_MAX_TRANSITIONS_PER_DAY,
     CONF_VENT_MAX_TRANSITIONS_PER_HOUR,
     CONF_VENT_MIN_DWELL_SECONDS,
@@ -152,7 +150,6 @@ from .const import (
     DEFAULT_UNOCCUPIED_HEATING_THRESHOLD,
     DEFAULT_VACATION_MODE_ENTITY,
     DEFAULT_VENT_DEBOUNCE_SECONDS,
-    DEFAULT_VENT_FAN_HARVEST_ENABLED,
     DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY,
     DEFAULT_VENT_MAX_TRANSITIONS_PER_HOUR,
     DEFAULT_VENT_MIN_DWELL_SECONDS,
@@ -418,9 +415,6 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             max_transitions_per_day=self._options.get(
                 CONF_VENT_MAX_TRANSITIONS_PER_DAY,
                 DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY,
-            ),
-            fan_harvest_enabled=self._options.get(
-                CONF_VENT_FAN_HARVEST_ENABLED, DEFAULT_VENT_FAN_HARVEST_ENABLED
             ),
         )
         self._last_heating_end_time: datetime | None = None
@@ -1230,98 +1224,6 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 if ambient_sensors:
                     temp_sensors = ambient_sensors
             result[area_id] = temp_sensors
-        return result
-
-    def _plume_heat_exclude_area_ids(self) -> set[str]:
-        """Return areas where a plume/equipment-adjacent sensor is overheated.
-
-        Triggers HEAT_EXCLUDE during heating so furnace air is not directed at
-        heat-generating equipment without skewing the area's ambient temperature.
-        """
-        excluded: set[str] = set()
-        overheat_offset = 1.7 if self.temperature_unit == UnitOfTemperature.CELSIUS else 3.0
-        for area_id, area_config in self._areas_config.items():
-            plume_sensors = area_config.get(CONF_AREA_PLUME_SENSORS, []) or []
-            if not plume_sensors:
-                continue
-            _, area_low, _ = self.thermostat_controller.get_area_target_temperatures(
-                area_id, hvac_mode_override=HVACMode.HEAT
-            )
-            if area_low is None and self._last_thermostat_state is not None:
-                area_low = self._last_thermostat_state.target_temp_low
-            if area_low is None:
-                continue
-            threshold = area_low + overheat_offset
-            for sensor_id in plume_sensors:
-                temp = get_temperature_from_state(
-                    self.hass.states.get(sensor_id), self.temperature_unit
-                )
-                if temp is not None and temp >= threshold:
-                    excluded.add(area_id)
-                    break
-        return excluded
-
-    def get_area_duct_temperatures(self) -> dict[str, float]:
-        """Return average duct temperature per area for fan free-cooling harvest.
-
-        Resolves explicitly configured per-area duct sensors first, then discovers
-        sibling temperature sensors on the same device as each area's vent cover
-        or matching ``sensor.<vent_stem>_duct_temperature``.
-        """
-        entity_reg = er.async_get(self.hass)
-        area_vents = self.get_area_vents()
-        result: dict[str, float] = {}
-
-        for area_id, vents in area_vents.items():
-            area_config = self._areas_config.get(area_id, {})
-            duct_sensor_ids: list[str] = list(
-                area_config.get(CONF_AREA_DUCT_TEMPERATURE_SENSORS, []) or []
-            )
-            if not duct_sensor_ids:
-                resolved_vents = self.vent_controller.resolve_area_vents(vents)
-                device_ids: set[str] = set()
-                for vent_id in resolved_vents:
-                    entry = entity_reg.async_get(vent_id)
-                    if entry is not None and entry.device_id:
-                        device_ids.add(entry.device_id)
-                if device_ids:
-                    for entry in entity_reg.entities.values():
-                        if (
-                            entry.device_id in device_ids
-                            and entry.domain == "sensor"
-                            and (
-                                entry.entity_id.endswith("_duct_temperature")
-                                or entry.device_class == "temperature"
-                                or entry.original_device_class == "temperature"
-                            )
-                        ):
-                            duct_sensor_ids.append(entry.entity_id)
-                if not duct_sensor_ids:
-                    for vent_id in resolved_vents:
-                        if not vent_id.startswith("cover."):
-                            continue
-                        stem = vent_id.removeprefix("cover.")
-                        candidates = [f"sensor.{stem}_duct_temperature"]
-                        if stem.endswith("_vent"):
-                            candidates.insert(
-                                0,
-                                f"sensor.{stem.removesuffix('_vent')}_duct_temperature",
-                            )
-                        for candidate in candidates:
-                            if self.hass.states.get(candidate) is not None:
-                                duct_sensor_ids.append(candidate)
-                                break
-
-            readings: list[float] = []
-            for sensor_id in dict.fromkeys(duct_sensor_ids):
-                temp = get_temperature_from_state(
-                    self.hass.states.get(sensor_id), self.temperature_unit
-                )
-                if temp is not None:
-                    readings.append(temp)
-            if readings:
-                result[area_id] = sum(readings) / len(readings)
-
         return result
 
     def _build_vent_only_room_temp_states(
@@ -2159,13 +2061,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         }
 
         climate_state = self.hass.states.get(self.thermostat)
-        physical_hvac_mode: HVACMode | None = None
         physical_hvac_action: str | None = None
         if climate_state is not None:
-            try:
-                physical_hvac_mode = HVACMode(climate_state.state)
-            except ValueError:
-                physical_hvac_mode = None
             raw_action = climate_state.attributes.get("hvac_action")
             if isinstance(raw_action, str):
                 physical_hvac_action = raw_action
@@ -2187,14 +2084,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             excluded_area_ids=excluded_area_ids,
             predictive_hvac_mode=predictive_hvac_mode,
             heat_load_area_ids=self.heat_load_area_ids,
-            heat_exclude_area_ids=self._plume_heat_exclude_area_ids(),
             unoccupied_heating_threshold=self._options.get(
                 CONF_UNOCCUPIED_HEATING_THRESHOLD,
                 DEFAULT_UNOCCUPIED_HEATING_THRESHOLD,
             ),
-            physical_hvac_mode=physical_hvac_mode,
             hvac_action=physical_hvac_action,
-            area_duct_temperatures=self.get_area_duct_temperatures(),
         )
 
         # Execute pending commands
