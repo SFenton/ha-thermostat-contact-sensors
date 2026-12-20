@@ -2809,18 +2809,17 @@ class TestPhase1VentControls:
         assert control_state.area_states["room_a"].vents[0].should_be_open is False
         assert control_state.area_states["room_c"].vents[0].should_be_open is True
 
-    def test_s2_fan_harvest_and_immediate_heating_reclose(self, hass):
-        """S2 opens a closed warm room's vent on off/fan with cool duct and immediately re-closes on heating."""
+    def test_mode_edge_heating_reclose_bypasses_dwell(self, hass):
+        """An open heat-excluded room's vent closes immediately when heating starts, bypassing dwell."""
         controller = VentController(
             hass,
             min_vents_open=1,
             max_closed_vents=1,
             vent_debounce_seconds=0,
             min_dwell_seconds=600,
-            fan_harvest_enabled=True,
         )
         vent_states = {
-            "cover.room_a_vent": STATE_CLOSED,
+            "cover.room_a_vent": STATE_OPEN,
             "cover.room_b_vent": STATE_OPEN,
         }
 
@@ -2834,49 +2833,9 @@ class TestPhase1VentControls:
 
         hass.states.get.side_effect = get_state
         now = datetime.now()
-
-        # 1. Thermostat OFF + continuous fan + cool duct (68F) + warm room_a (73.5F, heat-excluded) -> fan harvest opens!
-        harvest_state = controller.evaluate_all_vents(
-            area_vent_configs={
-                "room_a": ["cover.room_a_vent"],
-                "room_b": ["cover.room_b_vent"],
-            },
-            active_areas=[],
-            occupied_areas=[],
-            room_temp_states={
-                "room_a": RoomTemperatureState(
-                    area_id="room_a",
-                    area_name="Room A",
-                    determining_temperature=73.5,
-                    target_temp_low=70.0,
-                    target_temp_high=74.0,
-                ),
-                "room_b": RoomTemperatureState(
-                    area_id="room_b",
-                    area_name="Room B",
-                    determining_temperature=68.0,
-                    target_temp_low=70.0,
-                    target_temp_high=74.0,
-                ),
-            },
-            hvac_mode=HVACMode.OFF,
-            target_temp_low=70.0,
-            target_temp_high=74.0,
-            heat_load_area_ids={"room_a"},
-            physical_hvac_mode=HVACMode.OFF,
-            hvac_action="fan",
-            area_duct_temperatures={"room_a": 68.0},
-            now=now,
-        )
-        assert harvest_state.fan_harvest_vents == 1
-        assert harvest_state.area_states["room_a"].vents[0].should_be_open is True
-        assert ("cover.room_a_vent", True, harvest_state.area_states["room_a"].vents[0].open_reason) in harvest_state.pending_commands
-
-        # Simulate vent opened 60s ago (still inside 600s dwell window)
-        vent_states["cover.room_a_vent"] = STATE_OPEN
         controller._last_command_times["cover.room_a_vent"] = now
 
-        # 2. Furnace starts heating 60s later -> mode-edge closure bypasses dwell immediately!
+        # Furnace starts heating 60s later (inside 600s dwell window) -> mode-edge closure bypasses dwell!
         heat_state = controller.evaluate_all_vents(
             area_vent_configs={
                 "room_a": ["cover.room_a_vent"],
@@ -2904,9 +2863,7 @@ class TestPhase1VentControls:
             target_temp_low=70.0,
             target_temp_high=74.0,
             heat_load_area_ids={"room_a"},
-            physical_hvac_mode=HVACMode.HEAT,
             hvac_action="heating",
-            area_duct_temperatures={"room_a": 95.0},
             now=now + timedelta(seconds=60),
         )
         assert heat_state.area_states["room_a"].vents[0].should_be_open is False

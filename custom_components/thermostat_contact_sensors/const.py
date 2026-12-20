@@ -75,13 +75,11 @@ CONF_VENT_MIN_DWELL_SECONDS = "vent_min_dwell_seconds"
 CONF_VENT_STICKY_MARGIN = "vent_sticky_margin"
 CONF_VENT_MAX_TRANSITIONS_PER_HOUR = "vent_max_transitions_per_hour"
 CONF_VENT_MAX_TRANSITIONS_PER_DAY = "vent_max_transitions_per_day"
-CONF_VENT_FAN_HARVEST_ENABLED = "vent_fan_harvest_enabled"
 
 # Vent control configuration keys (per-area overrides)
 CONF_AREA_MIN_VENTS_OPEN = "area_min_vents_open"
 CONF_AREA_VENT_OPEN_DELAY_SECONDS = "area_vent_open_delay_seconds"
 CONF_AREA_PLUME_SENSORS = "plume_temperature_sensors"
-CONF_AREA_DUCT_TEMPERATURE_SENSORS = "duct_temperature_sensors"
 
 # Per-area critical temperature override
 CONF_AREA_FORCE_TRACK_WHEN_CRITICAL = "force_track_when_critical"
@@ -131,7 +129,6 @@ DEFAULT_VENT_MIN_DWELL_SECONDS = 600  # 10 min dwell for discretionary vent swap
 DEFAULT_VENT_STICKY_MARGIN = 1.0  # degrees margin to displace a closed vent
 DEFAULT_VENT_MAX_TRANSITIONS_PER_HOUR = 10  # per-vent hourly wear cap
 DEFAULT_VENT_MAX_TRANSITIONS_PER_DAY = 40  # per-vent daily wear cap
-DEFAULT_VENT_FAN_HARVEST_ENABLED = True  # free cooling via continuous blower when HVAC off
 DEFAULT_AWAY_HEAT_TEMP_DIFF = -3.0  # degrees to lower heat target when away
 DEFAULT_AWAY_COOL_TEMP_DIFF = 3.0  # degrees to raise cool target when away
 DEFAULT_VACATION_MODE_ENTITY = "input_boolean.vacation_mode"
