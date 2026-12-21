@@ -400,6 +400,13 @@ class AreaVirtualThermostat(CoordinatorEntity, RestoreEntity, ClimateEntity):
             "area_id": self._area_id,
             "area_name": self._area_name,
         }
+        state = coordinator.last_thermostat_state
+        room = state.room_states.get(self._area_id) if state else None
+        attrs.update({
+            "cycle_latched": room.cycle_latched if room else False,
+            "turn_off_temperature": room.turn_off_temperature if room else None,
+            "critical_hold": room.critical_hold if room else False,
+        })
 
         if area_state:
             attrs["is_occupied"] = area_state.is_occupied

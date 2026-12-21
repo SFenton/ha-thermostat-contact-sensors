@@ -19,11 +19,13 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_AREA_ENABLED,
+    CONF_SATIATION_AGGREGATION,
     CONF_TEMPERATURE_SENSORS,
     DOMAIN,
     PREDICTIVE_MODE_DISABLED,
     PREDICTIVE_MODE_PRE_COOL,
     PREDICTIVE_MODE_PRE_HEAT,
+    SATIATION_AGGREGATION_EXTREMUM,
 )
 from .coordinator import ThermostatContactSensorsCoordinator
 from .occupancy import AreaOccupancyState
@@ -31,6 +33,7 @@ from .thermostat_control import (
     RoomTemperatureState,
     ThermostatAction,
     ThermostatState,
+    aggregate_room_temperature,
     get_temperature_from_state,
 )
 
@@ -420,6 +423,15 @@ class ThermostatControlSensor(CoordinatorEntity, SensorEntity):
             "thermostat_entity_id": coordinator.thermostat,
             "paused_by_contact_sensors": coordinator.is_paused,
         }
+        diagnostics = coordinator.thermostat_controller.get_hysteresis_diagnostics()
+        if state is not None:
+            diagnostics["satiation_aggregation"] = state.satiation_aggregation
+            diagnostics["outdoor_temperature"] = state.outdoor_temperature
+            diagnostics["outdoor_temperature_entity"] = state.outdoor_temperature_entity
+            diagnostics["critical_hold_areas"] = [
+                area_id for area_id, room in state.room_states.items() if room.critical_hold
+            ]
+        attrs["hysteresis"] = diagnostics
 
         # Get thermostat friendly name
         thermostat_state = self.hass.states.get(coordinator.thermostat)
@@ -475,6 +487,9 @@ class ThermostatControlSensor(CoordinatorEntity, SensorEntity):
                 "has_valid_readings": room_state.has_valid_readings,
                 "sensor_readings": room_state.sensor_readings,
                 "heat_load_active": room_state.heat_load_active,
+                "cycle_latched": room_state.cycle_latched,
+                "turn_off_temperature": room_state.turn_off_temperature,
+                "critical_hold": room_state.critical_hold,
             }
             if room_state.determining_sensor:
                 room_summary[area_id]["determining_sensor"] = room_state.determining_sensor
@@ -581,17 +596,9 @@ class RoomTemperatureSensor(CoordinatorEntity, SensorEntity):
             return None, None
 
         mode = self._get_trend_mode()
-        if mode == HVACMode.HEAT:
-            sensor_id, temp = max(readings.items(), key=lambda x: x[1])
-            return temp, sensor_id
-        if mode == HVACMode.COOL:
-            sensor_id, temp = min(readings.items(), key=lambda x: x[1])
-            return temp, sensor_id
-
-        avg = sum(readings.values()) / len(readings)
-        # Pick the sensor closest to the avg for consistency.
-        sensor_id = min(readings.keys(), key=lambda s: abs(readings[s] - avg))
-        return avg, sensor_id
+        aggregation = self.coordinator.options.get(CONF_SATIATION_AGGREGATION, SATIATION_AGGREGATION_EXTREMUM)
+        sensor_id, temp = aggregate_room_temperature(readings, mode, aggregation)
+        return temp, sensor_id
 
     @property
     def native_value(self) -> float | None:
@@ -643,6 +650,12 @@ class RoomTemperatureSensor(CoordinatorEntity, SensorEntity):
             "overall_temperature": overall_temp,
             "overall_temperature_sensor": overall_sensor,
             "trend_mode": self._get_trend_mode().value if self._get_trend_mode() else None,
+            "turn_on_temperature": room_state.turn_on_temperature if room_state else None,
+            "turn_off_temperature": room_state.turn_off_temperature if room_state else None,
+            "cycle_latched": room_state.cycle_latched if room_state else False,
+            "effective_overshoot": room_state.effective_overshoot if room_state else 0.0,
+            "critical_hold": room_state.critical_hold if room_state else False,
+            "critical_release_temperature": room_state.critical_release_temperature if room_state else None,
         }
 
         if room_state is None:

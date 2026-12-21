@@ -20,6 +20,7 @@ The thermostat should be OFF when all active rooms are satiated.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
@@ -39,13 +40,27 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
+    CYCLE_LATCH_MAX_DURATION_MINUTES,
+    CYCLE_LATCH_RESTORE_MAX_AGE_MINUTES,
+    CYCLE_LATCH_STALL_MINUTES,
     DEFAULT_COOLING_BOOST_OFFSET,
+    DEFAULT_COOLING_OVERSHOOT_OUTDOOR_HOT_C,
+    DEFAULT_COOLING_OVERSHOOT_OUTDOOR_HOT_F,
+    DEFAULT_COOLING_OVERSHOOT_OUTDOOR_MILD_C,
+    DEFAULT_COOLING_OVERSHOOT_OUTDOOR_MILD_F,
     DEFAULT_HEATING_BOOST_OFFSET,
+    DEFAULT_HEATING_OVERSHOOT_OUTDOOR_COLD_C,
+    DEFAULT_HEATING_OVERSHOOT_OUTDOOR_COLD_F,
+    DEFAULT_HEATING_OVERSHOOT_OUTDOOR_MILD_C,
+    DEFAULT_HEATING_OVERSHOOT_OUTDOOR_MILD_F,
     DEFAULT_MIN_CYCLE_OFF_MINUTES,
     DEFAULT_MIN_CYCLE_ON_MINUTES,
     DEFAULT_TEMPERATURE_DEADBAND,
     DEFAULT_UNOCCUPIED_COOLING_THRESHOLD,
     DEFAULT_UNOCCUPIED_HEATING_THRESHOLD,
+    MAX_OVERSHOOT,
+    SATIATION_AGGREGATION_AVERAGE,
+    SATIATION_AGGREGATION_EXTREMUM,
 )
 from .occupancy import AreaOccupancyState, RoomOccupancyTracker
 
@@ -88,6 +103,7 @@ class SatiationReason(Enum):
     NO_TEMP_SENSORS = "no_temp_sensors"  # Room has no temperature sensors
     ALL_SENSORS_UNAVAILABLE = "all_sensors_unavailable"  # All sensors unavailable
     NO_TARGET_TEMP = "no_target_temp"  # Thermostat has no target temperature set
+    LATCHED_UNTIL_TURN_OFF = "latched_until_turn_off"
 
 
 @dataclass
@@ -123,6 +139,14 @@ class RoomTemperatureState:
     target_temperature: float | None = None
     target_temp_low: float | None = None
     target_temp_high: float | None = None
+    effective_overshoot: float = 0.0
+    turn_on_temperature: float | None = None
+    turn_off_temperature: float | None = None
+    cycle_latched: bool = False
+    cycle_latched_mode: HVACMode | None = None
+    critical_hold: bool = False
+    critical_hold_mode: HVACMode | None = None
+    critical_release_temperature: float | None = None
 
     @property
     def has_valid_readings(self) -> bool:
@@ -160,6 +184,18 @@ class RoomTemperatureState:
                 self.sensor_readings.items(), key=lambda x: abs(x[1] - target)
             )
             return closest
+
+
+@dataclass
+class CycleLatch:
+    """An overshoot frozen for one physical HVAC cycle."""
+
+    mode: HVACMode
+    started_at: datetime
+    overshoot: float
+    overshoot_source: str
+    outdoor_temperature: float | None = None
+    last_active_action_at: datetime | None = None
 
 
 @dataclass
@@ -212,6 +248,23 @@ class ThermostatState:
     # Recommended action
     recommended_action: ThermostatAction = ThermostatAction.NONE
     action_reason: str = ""
+    proposed_cycle_action: str = "keep"
+    proposed_cycle_clear_reason: str | None = None
+    proposed_cycle: CycleLatch | None = None
+    proposed_last_active_action_at: datetime | None = None
+    proposed_cycle_suppressed_mode: HVACMode | None = None
+    proposed_turn_on_cycle: CycleLatch | None = None
+    predictive_target_applied: bool = False
+    proposed_critical_latch: dict[str, str] = field(default_factory=dict)
+    satiation_aggregation: str = SATIATION_AGGREGATION_EXTREMUM
+    effective_heating_overshoot: float = 0.0
+    effective_cooling_overshoot: float = 0.0
+    heating_overshoot_source: str = "disabled"
+    cooling_overshoot_source: str = "disabled"
+    outdoor_temperature: float | None = None
+    outdoor_temperature_entity: str | None = None
+    target_source: str = "none"
+    diagnostic_unit: UnitOfTemperature | None = None
 
 
 def get_temperature_from_state(
@@ -265,8 +318,94 @@ def infer_temperature_unit_from_targets(
     return UnitOfTemperature.CELSIUS
 
 
+def aggregate_room_temperature(
+    readings: dict[str, float], mode: HVACMode | None,
+    aggregation: str = SATIATION_AGGREGATION_EXTREMUM,
+) -> tuple[str | None, float | None]:
+    """Aggregate room readings, choosing a representative sensor."""
+    if not readings:
+        return None, None
+    if aggregation == SATIATION_AGGREGATION_AVERAGE or mode not in (HVACMode.HEAT, HVACMode.COOL):
+        avg = sum(readings.values()) / len(readings)
+        return min(readings, key=lambda sensor: abs(readings[sensor] - avg)), avg
+    if mode == HVACMode.HEAT:
+        return max(readings.items(), key=lambda item: item[1])
+    return min(readings.items(), key=lambda item: item[1])
+
+
+def default_outdoor_anchors(effective_unit: str) -> tuple[float, float, float, float]:
+    """Return the heating and cooling outdoor anchors for the control unit."""
+    if effective_unit == UnitOfTemperature.CELSIUS:
+        return (DEFAULT_HEATING_OVERSHOOT_OUTDOOR_MILD_C, DEFAULT_HEATING_OVERSHOOT_OUTDOOR_COLD_C,
+                DEFAULT_COOLING_OVERSHOOT_OUTDOOR_MILD_C, DEFAULT_COOLING_OVERSHOOT_OUTDOOR_HOT_C)
+    return (DEFAULT_HEATING_OVERSHOOT_OUTDOOR_MILD_F, DEFAULT_HEATING_OVERSHOOT_OUTDOOR_COLD_F,
+            DEFAULT_COOLING_OVERSHOOT_OUTDOOR_MILD_F, DEFAULT_COOLING_OVERSHOOT_OUTDOOR_HOT_F)
+
+
+def compute_effective_overshoot(
+    mode: HVACMode, *, base: float, max_overshoot: float, mild_anchor: float,
+    extreme_anchor: float, outdoor_temp: float | None,
+) -> tuple[float, str]:
+    """Compute house overshoot from outdoor conditions."""
+    base = max(0.0, min(base, MAX_OVERSHOOT))
+    max_overshoot = max(0.0, min(max_overshoot, MAX_OVERSHOOT))
+    if mode not in (HVACMode.HEAT, HVACMode.COOL) or (base == 0.0 and max_overshoot == 0.0):
+        return 0.0, "disabled"
+    if max_overshoot <= base:
+        return base, "static"
+    if outdoor_temp is None:
+        return base, "outdoor_unavailable"
+    if mode == HVACMode.HEAT and extreme_anchor < mild_anchor:
+        fraction = (mild_anchor - outdoor_temp) / (mild_anchor - extreme_anchor)
+    elif mode == HVACMode.COOL and extreme_anchor > mild_anchor:
+        fraction = (outdoor_temp - mild_anchor) / (extreme_anchor - mild_anchor)
+    else:
+        return base, "static"
+    fraction = max(0.0, min(1.0, fraction))
+    return round(min(base + fraction * (max_overshoot - base), MAX_OVERSHOOT), 3), "outdoor_scaled"
+
+
+def resolve_room_overshoot(
+    mode: HVACMode, area_id: str, house_overshoot: float,
+    area_overshoot_caps: dict[str, tuple[float | None, float | None]] | None,
+) -> float:
+    """Tighten house overshoot for an individual area."""
+    if house_overshoot <= 0.0:
+        return 0.0
+    heat_cap, cool_cap = (area_overshoot_caps or {}).get(area_id, (None, None))
+    cap = heat_cap if mode == HVACMode.HEAT else cool_cap if mode == HVACMode.COOL else None
+    return house_overshoot if cap is None else max(0.0, min(house_overshoot, cap))
+
+
+def compute_heat_turn_off_threshold(
+    target_low: float, overshoot: float, target_high: float | None, deadband: float,
+) -> float | None:
+    """Return a heating turn-off threshold safely below the cooling target."""
+    raw = target_low + overshoot
+    if target_high is not None:
+        upper = target_high - max(deadband, 0.1)
+        if upper <= target_low - deadband:
+            return None
+        return min(raw, upper)
+    return raw
+
+
+def compute_cool_turn_off_threshold(
+    target_high: float, overshoot: float, target_low: float | None, deadband: float,
+) -> float | None:
+    """Return a cooling turn-off threshold safely above the heating target."""
+    raw = target_high - overshoot
+    if target_low is not None:
+        lower = target_low + max(deadband, 0.1)
+        if lower >= target_high + deadband:
+            return None
+        return max(raw, lower)
+    return raw
+
+
 def is_room_satiated_for_heat(
-    readings: dict[str, float], target: float, deadband: float
+    readings: dict[str, float], target: float, deadband: float,
+    aggregation: str = SATIATION_AGGREGATION_EXTREMUM,
 ) -> tuple[bool, str | None, float | None]:
     """Check if a room is satiated for heating mode.
 
@@ -287,7 +426,7 @@ def is_room_satiated_for_heat(
     threshold = target - deadband
 
     # Find the warmest sensor (most likely to be satiated)
-    warmest_sensor, warmest_temp = max(readings.items(), key=lambda x: x[1])
+    warmest_sensor, warmest_temp = aggregate_room_temperature(readings, HVACMode.HEAT, aggregation)
 
     if warmest_temp >= threshold:
         return True, warmest_sensor, warmest_temp
@@ -296,7 +435,8 @@ def is_room_satiated_for_heat(
 
 
 def is_room_satiated_for_cool(
-    readings: dict[str, float], target: float, deadband: float
+    readings: dict[str, float], target: float, deadband: float,
+    aggregation: str = SATIATION_AGGREGATION_EXTREMUM,
 ) -> tuple[bool, str | None, float | None]:
     """Check if a room is satiated for cooling mode.
 
@@ -317,7 +457,7 @@ def is_room_satiated_for_cool(
     threshold = target + deadband
 
     # Find the coolest sensor (most likely to be satiated)
-    coolest_sensor, coolest_temp = min(readings.items(), key=lambda x: x[1])
+    coolest_sensor, coolest_temp = aggregate_room_temperature(readings, HVACMode.COOL, aggregation)
 
     if coolest_temp <= threshold:
         return True, coolest_sensor, coolest_temp
@@ -330,6 +470,7 @@ def is_room_satiated_for_heat_cool(
     target_low: float,
     target_high: float,
     deadband: float,
+    aggregation: str = SATIATION_AGGREGATION_EXTREMUM,
 ) -> tuple[bool, str | None, float | None]:
     """Check if a room is satiated for heat_cool (auto) mode.
 
@@ -353,6 +494,9 @@ def is_room_satiated_for_heat_cool(
 
     heat_threshold = target_low - deadband
     cool_threshold = target_high + deadband
+    if aggregation == SATIATION_AGGREGATION_AVERAGE:
+        sensor, temp = aggregate_room_temperature(readings, HVACMode.HEAT_COOL, aggregation)
+        return heat_threshold <= temp <= cool_threshold, sensor, temp
 
     # Find the sensor closest to the comfortable range
     # A room is satiated if any sensor is in the comfortable zone
@@ -479,6 +623,16 @@ def determine_rooms_need_mode(
     need_cool = False
 
     for room_state in room_states.values():
+        if room_state.cycle_latched:
+            if room_state.cycle_latched_mode == HVACMode.HEAT:
+                need_heat = True
+            elif room_state.cycle_latched_mode == HVACMode.COOL:
+                need_cool = True
+        if room_state.is_critical and room_state.critical_hold_mode is not None:
+            if room_state.critical_hold_mode == HVACMode.HEAT:
+                need_heat = True
+            elif room_state.critical_hold_mode == HVACMode.COOL:
+                need_cool = True
         if room_state.determining_temperature is None:
             continue
 
@@ -547,6 +701,18 @@ class ThermostatController:
         cooling_boost_offset: float = DEFAULT_COOLING_BOOST_OFFSET,
         area_thermostats_getter: callable | None = None,
         global_thermostat_getter: callable | None = None,
+        temperature_unit: str = UnitOfTemperature.FAHRENHEIT,
+        satiation_aggregation: str = SATIATION_AGGREGATION_EXTREMUM,
+        heating_overshoot: float = 0.0,
+        heating_overshoot_max: float = 0.0,
+        cooling_overshoot: float = 0.0,
+        cooling_overshoot_max: float = 0.0,
+        heating_overshoot_outdoor_mild: float | None = None,
+        heating_overshoot_outdoor_cold: float | None = None,
+        cooling_overshoot_outdoor_mild: float | None = None,
+        cooling_overshoot_outdoor_hot: float | None = None,
+        critical_recovery_hysteresis: float = 0.0,
+        area_overshoot_caps: dict[str, tuple[float | None, float | None]] | None = None,
     ) -> None:
         """Initialize the thermostat controller.
 
@@ -577,7 +743,27 @@ class ThermostatController:
         self._global_thermostat_getter = global_thermostat_getter
 
         self._temperature_deadband = temperature_deadband
-        self._temperature_unit = UnitOfTemperature.FAHRENHEIT
+        self._temperature_unit = temperature_unit
+        self.satiation_aggregation = satiation_aggregation
+        self.heating_overshoot = heating_overshoot
+        self.heating_overshoot_max = heating_overshoot_max
+        self.cooling_overshoot = cooling_overshoot
+        self.cooling_overshoot_max = cooling_overshoot_max
+        self.heating_overshoot_outdoor_mild = heating_overshoot_outdoor_mild
+        self.heating_overshoot_outdoor_cold = heating_overshoot_outdoor_cold
+        self.cooling_overshoot_outdoor_mild = cooling_overshoot_outdoor_mild
+        self.cooling_overshoot_outdoor_hot = cooling_overshoot_outdoor_hot
+        self.critical_recovery_hysteresis = critical_recovery_hysteresis
+        self._area_overshoot_caps = area_overshoot_caps or {}
+        self._cycle: CycleLatch | None = None
+        self._cycle_suppressed_mode: HVACMode | None = None
+        self._critical_latch: dict[str, str] = {}
+        self._critical_hold_areas: list[str] = []
+        self._state_dirty = False
+        self._target_source = "none"
+        self._outdoor_temperature_entity: str | None = None
+        self._outdoor_temperature: float | None = None
+        self._diagnostic_unit = temperature_unit
         self._min_cycle_on_minutes = min_cycle_on_minutes
         self._min_cycle_off_minutes = min_cycle_off_minutes
         self._unoccupied_heating_threshold = unoccupied_heating_threshold
@@ -616,6 +802,172 @@ class ThermostatController:
         self._unsub_thermostat_state_change: callable | None = None
         self._unsub_temp_sensor_state_change: callable | None = None
         self._update_callbacks: list[callable] = []
+
+    @property
+    def active_cycle_mode(self) -> HVACMode | None:
+        """Return the mode of an active overshoot cycle."""
+        return self._cycle.mode if self._cycle else None
+
+    def get_latched_critical_mode(self, area_id: str) -> str | None:
+        """Read a committed critical latch without changing state."""
+        return self._critical_latch.get(area_id)
+
+    def note_active_hvac_action(self, now: datetime) -> None:
+        """Record physical activity without dirtying persistence on every tick."""
+        if self._cycle is not None:
+            self._cycle.last_active_action_at = now
+
+    def _schedule_hysteresis_save(self) -> None:
+        if self._store is not None:
+            self._store.async_delay_save(self._build_state_payload, 10)
+
+    def commit_hysteresis_state(self, state: ThermostatState, now: datetime | None = None) -> None:
+        """Commit an evaluation's proposed hysteresis state."""
+        dirty = False
+        self._outdoor_temperature_entity = state.outdoor_temperature_entity
+        self._outdoor_temperature = state.outdoor_temperature
+        self._diagnostic_unit = (
+            state.diagnostic_unit
+            if state.diagnostic_unit is not None
+            else infer_temperature_unit_from_targets(
+                state.target_temperature, state.target_temp_low, state.target_temp_high, fallback=self._temperature_unit
+            )
+        )
+        if state.proposed_cycle_action == "clear":
+            if self._cycle is not None:
+                self._cycle = None
+                dirty = True
+        elif state.proposed_cycle_action == "start" and state.proposed_cycle is not None:
+            if self._cycle != state.proposed_cycle:
+                self._cycle = state.proposed_cycle
+                dirty = True
+        elif (
+            state.proposed_cycle is not None
+            and self._cycle is not None
+            and state.proposed_last_active_action_at is not None
+        ):
+            self._cycle.last_active_action_at = state.proposed_last_active_action_at
+        self._cycle_suppressed_mode = state.proposed_cycle_suppressed_mode
+        self._critical_hold_areas = [
+            area_id for area_id, room in state.room_states.items() if room.critical_hold
+        ]
+        if self._critical_latch != state.proposed_critical_latch:
+            self._critical_latch = dict(state.proposed_critical_latch)
+            dirty = True
+        if dirty:
+            self._state_dirty = True
+            self._schedule_hysteresis_save()
+
+    def get_hysteresis_diagnostics(self) -> dict[str, Any]:
+        """Return committed hysteresis diagnostics."""
+        cycle = self._cycle
+        heat_mild, heat_cold, cool_mild, cool_hot = default_outdoor_anchors(self._diagnostic_unit)
+        heat_os, heat_source = compute_effective_overshoot(
+            HVACMode.HEAT, base=self.heating_overshoot, max_overshoot=self.heating_overshoot_max,
+            mild_anchor=self.heating_overshoot_outdoor_mild if self.heating_overshoot_outdoor_mild is not None else heat_mild,
+            extreme_anchor=self.heating_overshoot_outdoor_cold if self.heating_overshoot_outdoor_cold is not None else heat_cold,
+            outdoor_temp=self._outdoor_temperature,
+        )
+        cool_os, cool_source = compute_effective_overshoot(
+            HVACMode.COOL, base=self.cooling_overshoot, max_overshoot=self.cooling_overshoot_max,
+            mild_anchor=self.cooling_overshoot_outdoor_mild if self.cooling_overshoot_outdoor_mild is not None else cool_mild,
+            extreme_anchor=self.cooling_overshoot_outdoor_hot if self.cooling_overshoot_outdoor_hot is not None else cool_hot,
+            outdoor_temp=self._outdoor_temperature,
+        )
+        return {
+            "satiation_aggregation": self.satiation_aggregation,
+            "cycle_mode": cycle.mode.value if cycle else None,
+            "cycle_started_at": cycle.started_at.isoformat() if cycle else None,
+            "cycle_overshoot": cycle.overshoot if cycle else None,
+            "overshoot_source": cycle.overshoot_source if cycle else None,
+            "outdoor_temperature": self._outdoor_temperature if self._outdoor_temperature is not None else (cycle.outdoor_temperature if cycle else None),
+            "outdoor_temperature_entity": self._outdoor_temperature_entity,
+            "critical_hold_areas": list(self._critical_hold_areas),
+            "effective_heating_overshoot": heat_os,
+            "effective_cooling_overshoot": cool_os,
+            "heating_overshoot_source": heat_source,
+            "cooling_overshoot_source": cool_source,
+        }
+
+    def _apply_critical_hysteresis(
+        self, room: RoomTemperatureState, hvac_mode: HVACMode,
+        target: float | None, low: float | None, high: float | None,
+        previous: str | None = None,
+    ) -> str | None:
+        """Evaluate critical protection and return the proposed latch direction."""
+        if not room.sensor_readings or self.critical_recovery_hysteresis <= 0:
+            return None
+        h = self.critical_recovery_hysteresis
+        if hvac_mode == HVACMode.HEAT and target is None:
+            target = low
+        if hvac_mode == HVACMode.COOL and target is None:
+            target = high
+        if hvac_mode == HVACMode.HEAT and target is not None:
+            directions = [(HVACMode.HEAT, target, max(room.sensor_readings.items(), key=lambda x: x[1]))]
+        elif hvac_mode == HVACMode.COOL and target is not None:
+            directions = [(HVACMode.COOL, target, min(room.sensor_readings.items(), key=lambda x: x[1]))]
+        elif hvac_mode == HVACMode.HEAT_COOL and low is not None and high is not None:
+            directions = [
+                (HVACMode.HEAT, low, min(room.sensor_readings.items(), key=lambda x: x[1])),
+                (HVACMode.COOL, high, max(room.sensor_readings.items(), key=lambda x: x[1])),
+            ]
+        else:
+            return None
+        evaluated: list[tuple[HVACMode, float, str, float, float, float, float, str, float]] = []
+        for direction, goal, (sensor, temp) in directions:
+            if direction == HVACMode.HEAT:
+                threshold = self._unoccupied_heating_threshold
+                trigger = goal - threshold
+                release = min(trigger + h, goal - self._temperature_deadband)
+                label = "below heat target"
+                delta = goal - temp
+            else:
+                threshold = self._unoccupied_cooling_threshold
+                trigger = goal + threshold
+                release = max(trigger - h, goal + self._temperature_deadband)
+                label = "above cool target"
+                delta = temp - goal
+            evaluated.append((direction, goal, sensor, temp, threshold, trigger, release, label, delta))
+
+        # Pass 1: Active critical trips always take precedence over opposite-direction recovery holds,
+        # and an ongoing trip is never marked as a recovery hold.
+        for direction, goal, sensor, temp, threshold, trigger, _release, label, delta in evaluated:
+            tripped = temp < trigger if direction == HVACMode.HEAT else temp > trigger
+            if tripped:
+                room.is_critical = True
+                room.critical_hold = False
+                room.critical_hold_mode = direction
+                room.critical_release_temperature = None
+                room.critical_reason = (
+                    f"Temperature {temp:.1f}° is {delta:.1f}° {label} {goal:.1f}° "
+                    f"(threshold: {threshold:.1f}°)"
+                )
+                if hvac_mode == HVACMode.HEAT_COOL:
+                    room.determining_sensor = sensor
+                    room.determining_temperature = temp
+                return direction.value if h > 0 else None
+
+        # Pass 2: Recovery holds apply only when no direction is actively tripped.
+        for direction, goal, sensor, temp, threshold, _trigger, release, label, delta in evaluated:
+            held = (
+                h > 0 and previous == "heat" and temp < release
+                if direction == HVACMode.HEAT
+                else h > 0 and previous == "cool" and temp > release
+            )
+            if held:
+                room.is_critical = True
+                room.critical_hold = True
+                room.critical_hold_mode = direction
+                room.critical_release_temperature = release
+                room.critical_reason = (
+                    f"Temperature {temp:.1f}° is {delta:.1f}° {label} {goal:.1f}° "
+                    f"(threshold: {threshold:.1f}°) (recovering until {release:.1f}°)"
+                )
+                if hvac_mode == HVACMode.HEAT_COOL:
+                    room.determining_sensor = sensor
+                    room.determining_temperature = temp
+                return direction.value
+        return None
 
     @property
     def temperature_deadband(self) -> float:
@@ -829,6 +1181,7 @@ class ThermostatController:
         if self._global_thermostat_getter:
             global_thermostat = self._global_thermostat_getter()
             if global_thermostat is not None:
+                self._target_source = "virtual"
                 # Use effective temps which include away mode adjustment
                 target_temp_low = global_thermostat.effective_target_temp_low
                 target_temp_high = global_thermostat.effective_target_temp_high
@@ -860,6 +1213,7 @@ class ThermostatController:
         # Fall back to physical thermostat
         state = self.hass.states.get(self.thermostat_entity_id)
         if state is None:
+            self._target_source = "none"
             return None, None, None
 
         attrs = state.attributes
@@ -912,6 +1266,11 @@ class ThermostatController:
         final_target_temp = target_temp if target_temp is not None else self._stored_target_temp
         final_target_temp_low = target_temp_low if target_temp_low is not None else self._stored_target_temp_low
         final_target_temp_high = target_temp_high if target_temp_high is not None else self._stored_target_temp_high
+        self._target_source = (
+            "physical" if any(value is not None for value in (
+                final_target_temp, final_target_temp_low, final_target_temp_high
+            )) else "none"
+        )
 
         # When hvac_mode_override is provided, use it to select the correct target_temp
         # This is critical when thermostat is OFF but we've inferred HEAT or COOL mode
@@ -1034,7 +1393,10 @@ class ThermostatController:
             "No virtual thermostat for area %s, using physical thermostat targets",
             area_id,
         )
-        return self.get_target_temperatures(hvac_mode_override=hvac_mode_override)
+        source = self._target_source
+        targets = self.get_target_temperatures(hvac_mode_override=hvac_mode_override)
+        self._target_source = source
+        return targets
 
     def get_temperature_sensors_for_area(self, area_id: str) -> list[str]:
         """Get list of temperature sensor entity IDs for an area.
@@ -1061,6 +1423,7 @@ class ThermostatController:
         target_temp: float | None,
         target_temp_low: float | None,
         target_temp_high: float | None,
+        previous_critical: str | None = None,
     ) -> RoomTemperatureState:
         """Evaluate whether a room is satiated based on temperature readings.
 
@@ -1082,6 +1445,16 @@ class ThermostatController:
             target_temp_low=target_temp_low,
             target_temp_high=target_temp_high,
         )
+        if hvac_mode == HVACMode.HEAT and target_temp is not None:
+            room_state.turn_on_temperature = target_temp - self._temperature_deadband
+        elif hvac_mode == HVACMode.COOL and target_temp is not None:
+            room_state.turn_on_temperature = target_temp + self._temperature_deadband
+        if hvac_mode == HVACMode.HEAT and target_temp_low is not None:
+            room_state.turn_on_temperature = target_temp_low - self._temperature_deadband
+        elif hvac_mode == HVACMode.COOL and target_temp_high is not None:
+            room_state.turn_on_temperature = target_temp_high + self._temperature_deadband
+        if previous_critical is None:
+            previous_critical = self.get_latched_critical_mode(area.area_id)
         temperature_unit = infer_temperature_unit_from_targets(
             target_temp,
             target_temp_low,
@@ -1107,12 +1480,8 @@ class ThermostatController:
         # Helper: compute average temperature when we can't determine satiation
         def set_average_temperature() -> None:
             """Set determining temperature to average of all readings when no target."""
-            readings = list(room_state.sensor_readings.values())
-            avg_temp = sum(readings) / len(readings)
-            # Use the sensor closest to the average as the "determining" sensor
-            closest_sensor = min(
-                room_state.sensor_readings.keys(),
-                key=lambda s: abs(room_state.sensor_readings[s] - avg_temp)
+            closest_sensor, avg_temp = aggregate_room_temperature(
+                room_state.sensor_readings, None, self.satiation_aggregation
             )
             room_state.determining_sensor = closest_sensor
             room_state.determining_temperature = avg_temp
@@ -1122,10 +1491,14 @@ class ThermostatController:
             if target_temp is None:
                 room_state.satiation_reason = SatiationReason.NO_TARGET_TEMP
                 set_average_temperature()
+                self._apply_critical_hysteresis(
+                    room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+                )
                 return room_state
 
             is_sat, sensor, temp = is_room_satiated_for_heat(
-                room_state.sensor_readings, target_temp, self._temperature_deadband
+                room_state.sensor_readings, target_temp, self._temperature_deadband,
+                self.satiation_aggregation,
             )
             room_state.is_satiated = is_sat
             room_state.determining_sensor = sensor
@@ -1139,10 +1512,14 @@ class ThermostatController:
             if target_temp is None:
                 room_state.satiation_reason = SatiationReason.NO_TARGET_TEMP
                 set_average_temperature()
+                self._apply_critical_hysteresis(
+                    room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+                )
                 return room_state
 
             is_sat, sensor, temp = is_room_satiated_for_cool(
-                room_state.sensor_readings, target_temp, self._temperature_deadband
+                room_state.sensor_readings, target_temp, self._temperature_deadband,
+                self.satiation_aggregation,
             )
             room_state.is_satiated = is_sat
             room_state.determining_sensor = sensor
@@ -1163,6 +1540,7 @@ class ThermostatController:
                 target_temp_low,
                 target_temp_high,
                 self._temperature_deadband,
+                self.satiation_aggregation,
             )
             room_state.is_satiated = is_sat
             room_state.determining_sensor = sensor
@@ -1229,6 +1607,9 @@ class ThermostatController:
                     f"above cool target {target_temp_high:.1f}° (threshold: {self._unoccupied_cooling_threshold:.1f}°)"
                 )
 
+        self._apply_critical_hysteresis(
+            room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+        )
         return room_state
 
     def evaluate_room_critical(
@@ -1239,6 +1620,7 @@ class ThermostatController:
         target_temp: float | None,
         target_temp_low: float | None,
         target_temp_high: float | None,
+        previous_critical: str | None = None,
     ) -> RoomTemperatureState:
         """Evaluate whether an unoccupied room is in a critical temperature state.
 
@@ -1265,6 +1647,8 @@ class ThermostatController:
             target_temp_low=target_temp_low,
             target_temp_high=target_temp_high,
         )
+        if previous_critical is None:
+            previous_critical = self.get_latched_critical_mode(area.area_id)
         temperature_unit = infer_temperature_unit_from_targets(
             target_temp,
             target_temp_low,
@@ -1295,12 +1679,8 @@ class ThermostatController:
         # Helper: compute average temperature when we can't determine critical state
         def set_average_temperature() -> None:
             """Set determining temperature to average of all readings when no target."""
-            readings = list(room_state.sensor_readings.values())
-            avg_temp = sum(readings) / len(readings)
-            # Use the sensor closest to the average as the "determining" sensor
-            closest_sensor = min(
-                room_state.sensor_readings.keys(),
-                key=lambda s: abs(room_state.sensor_readings[s] - avg_temp)
+            closest_sensor, avg_temp = aggregate_room_temperature(
+                room_state.sensor_readings, None, self.satiation_aggregation
             )
             room_state.determining_sensor = closest_sensor
             room_state.determining_temperature = avg_temp
@@ -1312,6 +1692,9 @@ class ThermostatController:
         if hvac_mode == HVACMode.HEAT:
             if target_temp is None:
                 set_average_temperature()
+                self._apply_critical_hysteresis(
+                    room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+                )
                 return room_state
 
             hottest_sensor, hottest_temp = max(
@@ -1346,6 +1729,9 @@ class ThermostatController:
         elif hvac_mode == HVACMode.COOL:
             if target_temp is None:
                 set_average_temperature()
+                self._apply_critical_hysteresis(
+                    room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+                )
                 return room_state
 
             coldest_sensor, coldest_temp = min(
@@ -1398,6 +1784,9 @@ class ThermostatController:
                     f"above cool target {target_temp_high:.1f}° (threshold: {self._unoccupied_cooling_threshold:.1f}°)"
                 )
 
+        self._apply_critical_hysteresis(
+            room_state, hvac_mode, target_temp, target_temp_low, target_temp_high, previous_critical
+        )
         return room_state
 
     def can_turn_on(self, now: datetime | None = None) -> tuple[bool, str]:
@@ -1486,6 +1875,10 @@ class ThermostatController:
         predictive_target_temperature: float | None = None,
         predictive_reason: str | None = None,
         heat_load_area_ids: set[str] | None = None,
+        hvac_action: str | None = None,
+        outdoor_temperature: float | None = None,
+        outdoor_temperature_entity: str | None = None,
+        area_overshoot_caps: dict[str, tuple[float | None, float | None]] | None = None,
     ) -> ThermostatState:
         """Evaluate what action should be taken with the thermostat.
 
@@ -1546,6 +1939,29 @@ class ThermostatController:
         hvac_mode, is_on = self.get_thermostat_state()
         thermostat_available = hvac_mode is not None
         target_temp, target_temp_low, target_temp_high = self.get_target_temperatures()
+        target_source = self._target_source
+        unit_targets = (
+            eco_away_targets
+            if eco_away_targets is not None
+            else (target_temp, target_temp_low, target_temp_high)
+        )
+        effective_unit = infer_temperature_unit_from_targets(
+            *unit_targets, fallback=self._temperature_unit
+        )
+        heat_mild, heat_cold, cool_mild, cool_hot = default_outdoor_anchors(effective_unit)
+        heat_os, heat_source = compute_effective_overshoot(
+            HVACMode.HEAT, base=self.heating_overshoot, max_overshoot=self.heating_overshoot_max,
+            mild_anchor=self.heating_overshoot_outdoor_mild if self.heating_overshoot_outdoor_mild is not None else heat_mild,
+            extreme_anchor=self.heating_overshoot_outdoor_cold if self.heating_overshoot_outdoor_cold is not None else heat_cold,
+            outdoor_temp=outdoor_temperature,
+        )
+        cool_os, cool_source = compute_effective_overshoot(
+            HVACMode.COOL, base=self.cooling_overshoot, max_overshoot=self.cooling_overshoot_max,
+            mild_anchor=self.cooling_overshoot_outdoor_mild if self.cooling_overshoot_outdoor_mild is not None else cool_mild,
+            extreme_anchor=self.cooling_overshoot_outdoor_hot if self.cooling_overshoot_outdoor_hot is not None else cool_hot,
+            outdoor_temp=outdoor_temperature,
+        )
+        caps = self._area_overshoot_caps if area_overshoot_caps is None else area_overshoot_caps
 
         thermostat_state = ThermostatState(
             thermostat_entity_id=self.thermostat_entity_id,
@@ -1560,7 +1976,20 @@ class ThermostatController:
             predictive_hvac_mode=predictive_hvac_mode,
             predictive_target_temperature=predictive_target_temperature,
             predictive_reason=predictive_reason,
+            proposed_critical_latch=dict(self._critical_latch),
+            proposed_cycle_suppressed_mode=self._cycle_suppressed_mode,
+            satiation_aggregation=self.satiation_aggregation,
+            effective_heating_overshoot=heat_os,
+            effective_cooling_overshoot=cool_os,
+            heating_overshoot_source=heat_source,
+            cooling_overshoot_source=cool_source,
+            outdoor_temperature=outdoor_temperature,
+            outdoor_temperature_entity=outdoor_temperature_entity,
+            target_source=target_source,
+            diagnostic_unit=effective_unit,
         )
+        if self._cycle is not None:
+            thermostat_state.proposed_cycle = self._cycle
 
         # Track if paused - we still evaluate rooms for display, but won't take actions
         is_paused = self._is_paused_by_contact_sensors
@@ -1620,7 +2049,10 @@ class ThermostatController:
         # While the rest of the house trends toward HEAT, heat-loaded rooms are
         # self-heating: their cooling demand must not cool or block the house.
         self_heated_area_ids = (
-            heat_load_area_ids if inferred_mode == HVACMode.HEAT else set()
+            heat_load_area_ids if inferred_mode == HVACMode.HEAT or (
+                self._cycle is not None and self._cycle.mode == HVACMode.HEAT
+                and is_on and hvac_mode == HVACMode.HEAT
+            ) else set()
         )
         cooling_ignored_area_ids: set[str] = set()
 
@@ -1714,6 +2146,13 @@ class ThermostatController:
             room_state.is_active = True
             room_state.heat_load_active = area.area_id in heat_load_area_ids
             thermostat_state.room_states[area.area_id] = room_state
+            if room_state.critical_hold_mode is not None and self.critical_recovery_hysteresis > 0:
+                if is_area_tracked(area.area_id):
+                    thermostat_state.proposed_critical_latch[area.area_id] = room_state.critical_hold_mode.value
+                else:
+                    thermostat_state.proposed_critical_latch.pop(area.area_id, None)
+            else:
+                thermostat_state.proposed_critical_latch.pop(area.area_id, None)
 
             # Only count tracked rooms for decisions
             if is_area_tracked(area.area_id):
@@ -1765,6 +2204,13 @@ class ThermostatController:
             )
             room_state.heat_load_active = area.area_id in heat_load_area_ids
             thermostat_state.room_states[area.area_id] = room_state
+            if room_state.critical_hold_mode is not None and self.critical_recovery_hysteresis > 0:
+                if is_area_critical_eligible(area.area_id):
+                    thermostat_state.proposed_critical_latch[area.area_id] = room_state.critical_hold_mode.value
+                else:
+                    thermostat_state.proposed_critical_latch.pop(area.area_id, None)
+            else:
+                thermostat_state.proposed_critical_latch.pop(area.area_id, None)
 
             if (
                 room_state.is_critical
@@ -1847,6 +2293,148 @@ class ThermostatController:
         )
         main_rooms_need_heat = rooms_need_heat
         main_rooms_need_cool = rooms_need_cool
+        baseline_needs_heat, baseline_needs_cool = main_rooms_need_heat, main_rooms_need_cool
+        active_cycle = self._cycle
+        if hvac_mode is None:
+            pass
+        elif not is_on or hvac_mode not in (HVACMode.HEAT, HVACMode.COOL):
+            thermostat_state.proposed_cycle_suppressed_mode = None
+            if self._cycle is not None:
+                thermostat_state.proposed_cycle_action = "clear"
+                thermostat_state.proposed_cycle_clear_reason = "off" if not is_on else "mode_change"
+                thermostat_state.proposed_cycle = None
+                active_cycle = None
+        else:
+            if (thermostat_state.proposed_cycle_suppressed_mode is not None
+                    and thermostat_state.proposed_cycle_suppressed_mode != hvac_mode):
+                thermostat_state.proposed_cycle_suppressed_mode = None
+            if self._cycle is not None and self._cycle.mode != hvac_mode:
+                thermostat_state.proposed_cycle_action = "clear"
+                thermostat_state.proposed_cycle_clear_reason = "mode_change"
+                thermostat_state.proposed_cycle = None
+                active_cycle = None
+            elif self._cycle is not None:
+                active_actions = {"heating", "preheating", "defrosting"} if hvac_mode == HVACMode.HEAT else {"cooling", "drying"}
+                active_match = hvac_action in active_actions
+                reason = None
+                if is_paused:
+                    reason = "paused"
+                elif user_turned_off:
+                    reason = "user_off"
+                elif now - self._cycle.started_at >= timedelta(minutes=CYCLE_LATCH_MAX_DURATION_MINUTES):
+                    reason = "max_duration"
+                elif hvac_action is not None and not active_match and now - (
+                    self._cycle.last_active_action_at or self._cycle.started_at
+                ) >= timedelta(minutes=CYCLE_LATCH_STALL_MINUTES):
+                    reason = "stall"
+                if reason:
+                    thermostat_state.proposed_cycle_action = "clear"
+                    thermostat_state.proposed_cycle_clear_reason = reason
+                    thermostat_state.proposed_cycle = None
+                    active_cycle = None
+                    if reason in ("max_duration", "stall"):
+                        thermostat_state.proposed_cycle_suppressed_mode = hvac_mode
+                elif active_match:
+                    thermostat_state.proposed_last_active_action_at = now
+            if (active_cycle is None and thermostat_state.proposed_cycle_suppressed_mode != hvac_mode
+                    and not is_paused and not user_turned_off):
+                has_main = (hvac_mode == HVACMode.HEAT and baseline_needs_heat) or (
+                    hvac_mode == HVACMode.COOL and baseline_needs_cool
+                )
+                house_os, source = (heat_os, heat_source) if hvac_mode == HVACMode.HEAT else (cool_os, cool_source)
+                if has_main and house_os > 0:
+                    active_actions = {"heating", "preheating", "defrosting"} if hvac_mode == HVACMode.HEAT else {"cooling", "drying"}
+                    active_cycle = CycleLatch(hvac_mode, now, house_os, source, outdoor_temperature,
+                                              now if hvac_action in active_actions else None)
+                    thermostat_state.proposed_cycle_action = "start"
+                    thermostat_state.proposed_cycle_clear_reason = None
+                    thermostat_state.proposed_cycle = active_cycle
+        if active_cycle is not None and active_cycle.mode == evaluation_hvac_mode:
+            for area_id, room in thermostat_state.room_states.items():
+                if not room.is_active or area_id in heat_load_area_ids or room.determining_temperature is None:
+                    continue
+                room_os = resolve_room_overshoot(active_cycle.mode, area_id, active_cycle.overshoot, caps)
+                if room_os <= 0:
+                    continue
+                if active_cycle.mode == HVACMode.HEAT and room.target_temp_low is not None:
+                    turn_off = compute_heat_turn_off_threshold(room.target_temp_low, room_os, room.target_temp_high, self._temperature_deadband)
+                elif active_cycle.mode == HVACMode.HEAT and room.target_temperature is not None:
+                    turn_off = compute_heat_turn_off_threshold(room.target_temperature, room_os, room.target_temp_high, self._temperature_deadband)
+                elif active_cycle.mode == HVACMode.COOL and room.target_temp_high is not None:
+                    turn_off = compute_cool_turn_off_threshold(room.target_temp_high, room_os, room.target_temp_low, self._temperature_deadband)
+                elif active_cycle.mode == HVACMode.COOL and room.target_temperature is not None:
+                    turn_off = compute_cool_turn_off_threshold(room.target_temperature, room_os, room.target_temp_low, self._temperature_deadband)
+                else:
+                    continue
+                if turn_off is None:
+                    continue
+                room.effective_overshoot = room_os
+                room.turn_off_temperature = turn_off
+                temp = room.determining_temperature
+                opp_low = room.target_temp_low if room.target_temp_low is not None else target_temp_low
+                opp_high = room.target_temp_high if room.target_temp_high is not None else target_temp_high
+                if active_cycle.mode == HVACMode.HEAT:
+                    heat_sensor_overheated = bool(
+                        opp_high is not None
+                        and room.sensor_readings
+                        and max(room.sensor_readings.values()) > opp_high + self._temperature_deadband
+                    )
+                    if temp < turn_off and not heat_sensor_overheated:
+                        room.is_satiated = False
+                        if temp >= room.turn_on_temperature:
+                            room.satiation_reason = SatiationReason.LATCHED_UNTIL_TURN_OFF
+                            room.cycle_latched = True
+                            room.cycle_latched_mode = HVACMode.HEAT
+                    else:
+                        room.is_satiated = True
+                        room.satiation_reason = SatiationReason.SATIATED
+                        room.cycle_latched = False
+                        room.cycle_latched_mode = None
+                else:
+                    cool_sensor_overcooled = bool(
+                        opp_low is not None
+                        and room.sensor_readings
+                        and min(room.sensor_readings.values()) < opp_low - self._temperature_deadband
+                    )
+                    if temp > turn_off and not cool_sensor_overcooled:
+                        room.is_satiated = False
+                        if temp <= room.turn_on_temperature:
+                            room.satiation_reason = SatiationReason.LATCHED_UNTIL_TURN_OFF
+                            room.cycle_latched = True
+                            room.cycle_latched_mode = HVACMode.COOL
+                    else:
+                        room.is_satiated = True
+                        room.satiation_reason = SatiationReason.SATIATED
+                        room.cycle_latched = False
+                        room.cycle_latched_mode = None
+            tracked_active_count = 0
+            satiated_count = 0
+            for area_id, room in thermostat_state.room_states.items():
+                if not room.is_active or not is_area_tracked(area_id):
+                    continue
+                tracked_active_count += 1
+                if room.is_satiated:
+                    satiated_count += 1
+                elif evaluation_hvac_mode != HVACMode.HEAT and ignores_cooling_demand(area_id, room):
+                    satiated_count += 1
+                    cooling_ignored_area_ids.add(area_id)
+            thermostat_state.active_room_count = tracked_active_count
+            thermostat_state.satiated_room_count = satiated_count
+            thermostat_state.all_active_rooms_satiated = tracked_active_count > 0 and satiated_count == tracked_active_count
+        for area_id in set(thermostat_state.proposed_critical_latch) - set(thermostat_state.room_states):
+            thermostat_state.proposed_critical_latch.pop(area_id)
+        for area_id, room in thermostat_state.room_states.items():
+            if not room.sensor_readings or not (
+                is_area_tracked(area_id) if room.is_active else is_area_critical_eligible(area_id)
+            ):
+                thermostat_state.proposed_critical_latch.pop(area_id, None)
+        rooms_need_heat, rooms_need_cool = rooms_need(rooms_for_mode_check)
+        if self_heated_mode_rooms:
+            _, rooms_need_cool = rooms_need({
+                area_id: room for area_id, room in rooms_for_mode_check.items()
+                if area_id not in self_heated_mode_rooms
+            })
+        main_rooms_need_heat, main_rooms_need_cool = rooms_need_heat, rooms_need_cool
         # Pre-heat is speculative, so an occupied room already past the cool target
         # vetoes it whatever mode the thermostat is in. Satiation and the
         # determining sensor follow the current mode (the coldest sensor in HEAT),
@@ -1894,6 +2482,7 @@ class ThermostatController:
 
         if predictive_needs_conditioning and predictive_target_temperature is not None:
             thermostat_state.target_temperature = predictive_target_temperature
+            thermostat_state.predictive_target_applied = True
 
         thermostat_state.rooms_need_heat = rooms_need_heat
         thermostat_state.rooms_need_cool = rooms_need_cool
@@ -1904,12 +2493,27 @@ class ThermostatController:
         # In eco mode, only consider active rooms (critical_count will be 0)
         # Use tracked_active_count (only tracked rooms) for decision making
         unsatiated_active = tracked_active_count - satiated_count
+        active_critical = self.critical_recovery_hysteresis > 0 and any(
+            room.is_active
+            and room.is_critical
+            and is_area_tracked(area_id)
+            and not (
+                room.critical_hold_mode == HVACMode.COOL
+                and ignores_cooling_demand(area_id, room)
+            )
+            and (
+                hvac_mode in (None, HVACMode.OFF, HVACMode.HEAT_COOL)
+                or room.critical_hold_mode == hvac_mode
+            )
+            for area_id, room in thermostat_state.room_states.items()
+        )
         if hvac_mode is None or hvac_mode == HVACMode.OFF:
             # Use absolute temperature needs for consensus logic
             needs_conditioning = (
                 rooms_need_heat
                 or rooms_need_cool
                 or critical_count > 0
+                or active_critical
                 or predictive_needs_conditioning
             )
         else:
@@ -1917,6 +2521,7 @@ class ThermostatController:
             needs_conditioning = (
                 unsatiated_active > 0
                 or critical_count > 0
+                or active_critical
                 or predictive_needs_conditioning
             )
 
@@ -2053,6 +2658,15 @@ class ThermostatController:
                         thermostat_state.action_reason = f"{' and '.join(reason_parts)} ({consensus_reason})"
                         # Store the mode to engage so execute_action knows which mode to use
                         thermostat_state.inferred_hvac_mode = mode_to_engage
+                        if mode_to_engage in (HVACMode.HEAT, HVACMode.COOL):
+                            main_demand = (mode_to_engage == HVACMode.HEAT and main_rooms_need_heat) or (
+                                mode_to_engage == HVACMode.COOL and main_rooms_need_cool
+                            )
+                            house_os, source = (heat_os, heat_source) if mode_to_engage == HVACMode.HEAT else (cool_os, cool_source)
+                            if main_demand and house_os > 0:
+                                thermostat_state.proposed_turn_on_cycle = CycleLatch(
+                                    mode_to_engage, now, house_os, source, outdoor_temperature
+                                )
                     else:
                         thermostat_state.recommended_action = ThermostatAction.WAIT_CYCLE_OFF
                         thermostat_state.action_reason = f"Want to turn on but {cycle_reason}"
@@ -2094,12 +2708,48 @@ class ThermostatController:
                     predictive_needs_conditioning
                     and predictive_hvac_mode == hvac_mode
                 )
+                opposite_cool_sensor_exceeded = any(
+                    room.is_active
+                    and room.sensor_readings
+                    and max(room.sensor_readings.values())
+                    > (
+                        room.target_temp_high
+                        if room.target_temp_high is not None
+                        else effective_target_high
+                    )
+                    + self._temperature_deadband
+                    for area_id, room in rooms_for_mode_check.items()
+                    if area_id not in heat_load_area_ids
+                )
+                opposite_heat_sensor_exceeded = any(
+                    room.is_active
+                    and room.sensor_readings
+                    and min(room.sensor_readings.values())
+                    < (
+                        room.target_temp_low
+                        if room.target_temp_low is not None
+                        else effective_target_low
+                    )
+                    - self._temperature_deadband
+                    for room in rooms_for_mode_check.values()
+                )
+                opposite_mode_override = (
+                    (hvac_mode == HVACMode.HEAT and (main_rooms_need_cool or opposite_cool_sensor_exceeded))
+                    or (hvac_mode == HVACMode.COOL and (main_rooms_need_heat or opposite_heat_sensor_exceeded))
+                )
                 current_mode_mismatches_trend = (
                     hvac_mode in (HVACMode.HEAT, HVACMode.COOL)
                     and inferred_mode in (HVACMode.HEAT, HVACMode.COOL)
                     and hvac_mode != inferred_mode
                     and current_mode_has_demand
                     and not predictive_holds_current_mode
+                    and not (
+                        (active_cycle is not None and active_cycle.mode == hvac_mode
+                         and not opposite_mode_override)
+                        or (any(room.critical_hold and room.critical_hold_mode == hvac_mode
+                                for room in thermostat_state.room_states.values())
+                            and not opposite_mode_override)
+                    )
                 )
                 if predictive_requests_mode_change:
                     thermostat_state.recommended_action = ThermostatAction.TURN_ON
@@ -2186,6 +2836,7 @@ class ThermostatController:
             "min_cycle_off_minutes": self._min_cycle_off_minutes,
             "unoccupied_heating_threshold": self._unoccupied_heating_threshold,
             "unoccupied_cooling_threshold": self._unoccupied_cooling_threshold,
+            "hysteresis": self.get_hysteresis_diagnostics(),
             "rooms": {
                 area_id: {
                     "area_name": room.area_name,
@@ -2197,6 +2848,12 @@ class ThermostatController:
                     "determining_sensor": room.determining_sensor,
                     "determining_temperature": room.determining_temperature,
                     "sensor_readings": room.sensor_readings,
+                    "cycle_latched": room.cycle_latched,
+                    "turn_on_temperature": room.turn_on_temperature,
+                    "turn_off_temperature": room.turn_off_temperature,
+                    "effective_overshoot": room.effective_overshoot,
+                    "critical_hold": room.critical_hold,
+                    "critical_release_temperature": room.critical_release_temperature,
                 }
                 for area_id, room in state.room_states.items()
             },
@@ -2231,6 +2888,22 @@ class ThermostatController:
             return None
 
         if target_mode == HVACMode.HEAT:
+            if thermostat_state.target_temperature is None and thermostat_state.target_temp_low is None:
+                return None
+            if thermostat_state.target_source == "virtual" and not thermostat_state.predictive_target_applied:
+                cycle = thermostat_state.proposed_turn_on_cycle
+                if cycle is None or cycle.mode != target_mode:
+                    cycle = thermostat_state.proposed_cycle if thermostat_state.proposed_cycle_action != "clear" else None
+                if cycle is not None and cycle.mode == target_mode and cycle.overshoot > 0:
+                    unit = infer_temperature_unit_from_targets(thermostat_state.target_temperature,
+                        thermostat_state.target_temp_low, thermostat_state.target_temp_high, fallback=self._temperature_unit)
+                    step = 0.5 if unit == UnitOfTemperature.CELSIUS else 1.0
+                    overshoot = math.ceil(cycle.overshoot / step) * step
+                    base = thermostat_state.target_temp_low if thermostat_state.target_temp_low is not None else thermostat_state.target_temperature
+                    if thermostat_state.target_temp_high is not None and thermostat_state.target_temp_high > base:
+                        overshoot = min(overshoot, max(0.0, thermostat_state.target_temp_high - max(self._temperature_deadband, 0.1) - base))
+                    return {"entity_id": self.thermostat_entity_id,
+                            "temperature": base + self._heating_boost_offset + overshoot}
             if thermostat_state.target_temperature is None:
                 return None
             return {
@@ -2239,6 +2912,22 @@ class ThermostatController:
             }
 
         if target_mode == HVACMode.COOL:
+            if thermostat_state.target_temperature is None and thermostat_state.target_temp_high is None:
+                return None
+            if thermostat_state.target_source == "virtual" and not thermostat_state.predictive_target_applied:
+                cycle = thermostat_state.proposed_turn_on_cycle
+                if cycle is None or cycle.mode != target_mode:
+                    cycle = thermostat_state.proposed_cycle if thermostat_state.proposed_cycle_action != "clear" else None
+                if cycle is not None and cycle.mode == target_mode and cycle.overshoot > 0:
+                    unit = infer_temperature_unit_from_targets(thermostat_state.target_temperature,
+                        thermostat_state.target_temp_low, thermostat_state.target_temp_high, fallback=self._temperature_unit)
+                    step = 0.5 if unit == UnitOfTemperature.CELSIUS else 1.0
+                    overshoot = math.ceil(cycle.overshoot / step) * step
+                    base = thermostat_state.target_temp_high if thermostat_state.target_temp_high is not None else thermostat_state.target_temperature
+                    if thermostat_state.target_temp_low is not None and thermostat_state.target_temp_low < base:
+                        overshoot = min(overshoot, max(0.0, base - (thermostat_state.target_temp_low + max(self._temperature_deadband, 0.1))))
+                    return {"entity_id": self.thermostat_entity_id,
+                            "temperature": base - self._cooling_boost_offset - overshoot}
             if thermostat_state.target_temperature is None:
                 return None
             return {
@@ -2394,6 +3083,21 @@ class ThermostatController:
                 blocking=True,
             )
 
+            if thermostat_state.proposed_turn_on_cycle is not None:
+                self._cycle = thermostat_state.proposed_turn_on_cycle
+                self._cycle_suppressed_mode = None
+                self._state_dirty = True
+                self._schedule_hysteresis_save()
+            elif (self._cycle is not None and self._cycle.mode != target_mode) or (
+                thermostat_state.hvac_mode in (HVACMode.HEAT, HVACMode.COOL)
+                and target_mode in (HVACMode.HEAT, HVACMode.COOL)
+                and thermostat_state.hvac_mode != target_mode
+            ):
+                self._cycle = None
+                self._cycle_suppressed_mode = None
+                self._state_dirty = True
+                self._schedule_hysteresis_save()
+
             # Apply boost offset to temperature setpoint to ensure thermostat calls for heat/cool
             # This overcomes the physical thermostat's internal deadband
             await self._apply_boost_temperature(target_mode, thermostat_state)
@@ -2485,6 +3189,10 @@ class ThermostatController:
             # Update cycle tracking and set our turn-off flag
             self.record_thermostat_off()
             self._we_turned_off = True
+            self._cycle = None
+            self._cycle_suppressed_mode = None
+            self._state_dirty = True
+            self._schedule_hysteresis_save()
             return True
 
         return False
@@ -2502,19 +3210,8 @@ class ThermostatController:
         if self._store is None:
             return
 
-        state_data = {
-            "we_turned_off": self._we_turned_off,
-            "previous_hvac_mode": self._previous_hvac_mode,
-            "previous_fan_mode": self._previous_fan_mode,
-            "we_changed_fan_mode": self._we_changed_fan_mode,
-            "stored_target_temp": self._stored_target_temp,
-            "stored_target_temp_low": self._stored_target_temp_low,
-            "stored_target_temp_high": self._stored_target_temp_high,
-            "last_on_time": self._last_on_time.isoformat() if self._last_on_time else None,
-            "last_off_time": self._last_off_time.isoformat() if self._last_off_time else None,
-            "saved_at": dt_util.utcnow().isoformat(),
-        }
-
+        state_data = self._build_state_payload()
+        self._state_dirty = False
         await self._store.async_save(state_data)
         _LOGGER.debug(
             "Saved thermostat controller state: we_turned_off=%s, previous_hvac_mode=%s, "
@@ -2526,6 +3223,29 @@ class ThermostatController:
             self._stored_target_temp_low,
             self._stored_target_temp_high,
         )
+
+    def _build_state_payload(self) -> dict[str, Any]:
+        """Build the complete state for immediate and deferred saves."""
+        cycle = self._cycle
+        return {
+            "we_turned_off": self._we_turned_off,
+            "previous_hvac_mode": self._previous_hvac_mode,
+            "previous_fan_mode": self._previous_fan_mode,
+            "we_changed_fan_mode": self._we_changed_fan_mode,
+            "stored_target_temp": self._stored_target_temp,
+            "stored_target_temp_low": self._stored_target_temp_low,
+            "stored_target_temp_high": self._stored_target_temp_high,
+            "last_on_time": self._last_on_time.isoformat() if self._last_on_time else None,
+            "last_off_time": self._last_off_time.isoformat() if self._last_off_time else None,
+            "saved_at": dt_util.utcnow().isoformat(),
+            "cycle_latch": {
+                "mode": cycle.mode.value, "started_at": cycle.started_at.isoformat(),
+                "overshoot": cycle.overshoot, "overshoot_source": cycle.overshoot_source,
+                "outdoor_temperature": cycle.outdoor_temperature,
+                "last_active_action_at": cycle.last_active_action_at.isoformat() if cycle.last_active_action_at else None,
+            } if cycle else None,
+            "critical_latch": dict(self._critical_latch),
+        }
 
     async def _async_restore_state(self) -> None:
         """Restore thermostat controller state from storage."""
@@ -2567,6 +3287,24 @@ class ThermostatController:
                 self._last_off_time = datetime.fromisoformat(stored_data["last_off_time"])
             except (ValueError, TypeError):
                 self._last_off_time = None
+        try:
+            saved_at = datetime.fromisoformat(stored_data["saved_at"])
+        except (KeyError, ValueError, TypeError):
+            saved_at = None
+        if saved_at is not None and dt_util.utcnow() - saved_at <= timedelta(minutes=CYCLE_LATCH_RESTORE_MAX_AGE_MINUTES):
+            cycle = stored_data.get("cycle_latch")
+            if isinstance(cycle, dict):
+                try:
+                    self._cycle = CycleLatch(
+                        HVACMode(cycle["mode"]), datetime.fromisoformat(cycle["started_at"]),
+                        cycle["overshoot"], cycle["overshoot_source"], cycle.get("outdoor_temperature"),
+                        datetime.fromisoformat(cycle["last_active_action_at"]) if cycle.get("last_active_action_at") else None,
+                    )
+                except (KeyError, ValueError, TypeError):
+                    self._cycle = None
+            critical = stored_data.get("critical_latch")
+            if isinstance(critical, dict):
+                self._critical_latch = {key: value for key, value in critical.items() if value in ("heat", "cool")}
 
         _LOGGER.debug(
             "Restored thermostat controller state: we_turned_off=%s, previous_hvac_mode=%s, "

@@ -11,7 +11,7 @@ from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
 from homeassistant.components.cover import DOMAIN as COVER_DOMAIN
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.components.weather import DOMAIN as WEATHER_DOMAIN
-from homeassistant.const import CONF_NAME
+from homeassistant.const import CONF_NAME, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
@@ -21,6 +21,8 @@ from .const import (
     CONF_AREA_ENABLED,
     CONF_AREA_FORCE_TRACK_WHEN_CRITICAL,
     CONF_AREA_ID,
+    CONF_AREA_MAX_COOLING_OVERSHOOT,
+    CONF_AREA_MAX_HEATING_OVERSHOOT,
     CONF_AREA_PLUME_SENSORS,
     CONF_AREA_TRACK_ONLY_WHEN_OCCUPIED,
     CONF_AREA_VENT_OPEN_DELAY_SECONDS,
@@ -32,8 +34,17 @@ from .const import (
     CONF_CLOSE_TIMEOUT,
     CONF_CONTACT_SENSORS,
     CONF_COOLING_BOOST_OFFSET,
+    CONF_COOLING_OVERSHOOT,
+    CONF_COOLING_OVERSHOOT_MAX,
+    CONF_COOLING_OVERSHOOT_OUTDOOR_HOT,
+    CONF_COOLING_OVERSHOOT_OUTDOOR_MILD,
+    CONF_CRITICAL_RECOVERY_HYSTERESIS,
     CONF_GRACE_PERIOD_MINUTES,
     CONF_HEATING_BOOST_OFFSET,
+    CONF_HEATING_OVERSHOOT,
+    CONF_HEATING_OVERSHOOT_MAX,
+    CONF_HEATING_OVERSHOOT_OUTDOOR_COLD,
+    CONF_HEATING_OVERSHOOT_OUTDOOR_MILD,
     CONF_MAX_CLOSED_VENTS,
     CONF_MIN_CYCLE_OFF_MINUTES,
     CONF_MIN_CYCLE_ON_MINUTES,
@@ -46,6 +57,7 @@ from .const import (
     CONF_NOTIFY_TITLE_PAUSED,
     CONF_NOTIFY_TITLE_RESUMED,
     CONF_OPEN_TIMEOUT,
+    CONF_OVERSHOOT_OUTDOOR_ENTITY,
     CONF_PREDICTIVE_ACTIVITY_ENTITIES,
     CONF_PREDICTIVE_ACTIVITY_HEAT_GAIN,
     CONF_PREDICTIVE_ALLOW_AWAY,
@@ -59,6 +71,7 @@ from .const import (
     CONF_PREDICTIVE_HISTORY_LOOKBACK_DAYS,
     CONF_PREDICTIVE_HUMIDITY_SENSITIVITY,
     CONF_PREDICTIVE_HUMIDITY_SENSORS,
+    CONF_PREDICTIVE_LATCH_HYSTERESIS,
     CONF_PREDICTIVE_LEARNING_REFRESH_INTERVAL,
     CONF_PREDICTIVE_LEARNING_WINDOW_MINUTES,
     CONF_PREDICTIVE_LOOKAHEAD_HOURS,
@@ -74,6 +87,7 @@ from .const import (
     CONF_PREDICTIVE_TREND_WEIGHT,
     CONF_PREDICTIVE_TRIGGER_MARGIN,
     CONF_PREDICTIVE_WEATHER_ENTITY,
+    CONF_SATIATION_AGGREGATION,
     CONF_SENSORS,
     CONF_TEMPERATURE_DEADBAND,
     CONF_TEMPERATURE_SENSORS,
@@ -132,6 +146,13 @@ from .const import (
     DEFAULT_VENT_DEBOUNCE_SECONDS,
     DEFAULT_VENT_OPEN_DELAY_SECONDS,
     DOMAIN,
+    MAX_OVERSHOOT,
+    SATIATION_AGGREGATION_EXTREMUM,
+    SATIATION_AGGREGATION_OPTIONS,
+)
+from .thermostat_control import (
+    default_outdoor_anchors,
+    infer_temperature_unit_from_targets,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +177,7 @@ def _default_predictive_options() -> dict[str, Any]:
         CONF_PREDICTIVE_COMFORT_HIGH: DEFAULT_PREDICTIVE_COMFORT_HIGH,
         CONF_PREDICTIVE_LOOKAHEAD_HOURS: DEFAULT_PREDICTIVE_LOOKAHEAD_HOURS,
         CONF_PREDICTIVE_TRIGGER_MARGIN: DEFAULT_PREDICTIVE_TRIGGER_MARGIN,
+        CONF_PREDICTIVE_LATCH_HYSTERESIS: 0.0,
         CONF_PREDICTIVE_PRECOOL_OFFSET: DEFAULT_PREDICTIVE_PRECOOL_OFFSET,
         CONF_PREDICTIVE_PREHEAT_OFFSET: DEFAULT_PREDICTIVE_PREHEAT_OFFSET,
         CONF_PREDICTIVE_OUTDOOR_INFLUENCE: DEFAULT_PREDICTIVE_OUTDOOR_INFLUENCE,
@@ -418,8 +440,87 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
                 "configure_area_sensors",
                 "global_settings",
                 "predictive_comfort",
+                "cycle_hysteresis",
                 "thermostat",
             ],
+        )
+
+    async def async_step_cycle_hysteresis(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Configure cycle and critical hysteresis."""
+        options = dict(self.config_entry.options)
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        unit = self.hass.config.units.temperature_unit
+        if coordinator is not None:
+            unit = infer_temperature_unit_from_targets(
+                *coordinator.thermostat_controller.get_target_temperatures(), fallback=coordinator.temperature_unit
+            )
+        else:
+            state = self.hass.states.get(self.config_entry.data.get(CONF_THERMOSTAT, ""))
+            if state is not None:
+                for key in ("temperature_unit", "unit_of_measurement"):
+                    if state.attributes.get(key) in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
+                        unit = state.attributes[key]
+                        break
+        heat_mild, heat_cold, cool_mild, cool_hot = default_outdoor_anchors(unit)
+        optional = {
+            CONF_OVERSHOOT_OUTDOOR_ENTITY: None,
+            CONF_HEATING_OVERSHOOT_OUTDOOR_MILD: heat_mild,
+            CONF_HEATING_OVERSHOOT_OUTDOOR_COLD: heat_cold,
+            CONF_COOLING_OVERSHOOT_OUTDOOR_MILD: cool_mild,
+            CONF_COOLING_OVERSHOOT_OUTDOOR_HOT: cool_hot,
+        }
+        numeric = {
+            CONF_HEATING_OVERSHOOT: 0.0, CONF_HEATING_OVERSHOOT_MAX: 0.0,
+            CONF_COOLING_OVERSHOOT: 0.0, CONF_COOLING_OVERSHOOT_MAX: 0.0,
+            CONF_CRITICAL_RECOVERY_HYSTERESIS: 0.0,
+        }
+        errors = {}
+        if user_input is not None:
+            for key in optional:
+                value = user_input.get(key)
+                if value is None or value == "":
+                    options.pop(key, None)
+                else:
+                    options[key] = value
+            for key in numeric:
+                if key in user_input:
+                    options[key] = user_input[key]
+            options[CONF_SATIATION_AGGREGATION] = user_input.get(
+                CONF_SATIATION_AGGREGATION, options.get(CONF_SATIATION_AGGREGATION, SATIATION_AGGREGATION_EXTREMUM)
+            )
+            heat_base = options.get(CONF_HEATING_OVERSHOOT, 0.0)
+            heat_max = options.get(CONF_HEATING_OVERSHOOT_MAX, 0.0)
+            cool_base = options.get(CONF_COOLING_OVERSHOOT, 0.0)
+            cool_max = options.get(CONF_COOLING_OVERSHOOT_MAX, 0.0)
+            if (0 < heat_max < heat_base) or (0 < cool_max < cool_base):
+                errors["base"] = "overshoot_max_below_base"
+            anchors = {key: options.get(key, default) for key, default in optional.items() if default is not None}
+            if (anchors[CONF_HEATING_OVERSHOOT_OUTDOOR_COLD] >= anchors[CONF_HEATING_OVERSHOOT_OUTDOOR_MILD]
+                    or anchors[CONF_COOLING_OVERSHOOT_OUTDOOR_HOT] <= anchors[CONF_COOLING_OVERSHOOT_OUTDOOR_MILD]):
+                errors["base"] = "invalid_outdoor_anchors"
+            if not errors:
+                return self.async_create_entry(title="", data=options)
+        schema = {
+            vol.Optional(CONF_SATIATION_AGGREGATION, default=options.get(CONF_SATIATION_AGGREGATION, SATIATION_AGGREGATION_EXTREMUM)):
+                selector.SelectSelector(selector.SelectSelectorConfig(options=SATIATION_AGGREGATION_OPTIONS, translation_key="satiation_aggregation")),
+        }
+        for key, default in numeric.items():
+            schema[vol.Optional(key, default=options.get(key, default))] = selector.NumberSelector(
+                selector.NumberSelectorConfig(min=0.0, max=MAX_OVERSHOOT, step=0.1, mode=selector.NumberSelectorMode.BOX)
+            )
+        for key in optional:
+            if key == CONF_OVERSHOOT_OUTDOOR_ENTITY:
+                schema[vol.Optional(key)] = selector.EntitySelector(selector.EntitySelectorConfig(domain=["sensor", "weather"], multiple=False))
+            else:
+                schema[vol.Optional(key)] = selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=-60.0, max=140.0, step=0.5, mode=selector.NumberSelectorMode.BOX
+                ))
+        suggested = {key: options[key] for key in optional if options.get(key) is not None}
+        return self.async_show_form(
+            step_id="cycle_hysteresis", data_schema=self.add_suggested_values_to_schema(vol.Schema(schema), suggested),
+            errors=errors,
         )
 
     async def async_step_predictive_comfort(
@@ -545,6 +646,8 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
                         mode=selector.NumberSelectorMode.BOX,
                     )
                 ),
+                vol.Optional(CONF_PREDICTIVE_LATCH_HYSTERESIS, default=options[CONF_PREDICTIVE_LATCH_HYSTERESIS]):
+                    selector.NumberSelector(selector.NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=selector.NumberSelectorMode.BOX)),
                 vol.Optional(
                     CONF_PREDICTIVE_PRECOOL_OFFSET,
                     default=options[CONF_PREDICTIVE_PRECOOL_OFFSET],
@@ -1322,6 +1425,9 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
                 areas_config[area_id][CONF_AREA_VENT_OPEN_DELAY_SECONDS] = user_input[
                     CONF_AREA_VENT_OPEN_DELAY_SECONDS
                 ]
+            for key in (CONF_AREA_MAX_HEATING_OVERSHOOT, CONF_AREA_MAX_COOLING_OVERSHOOT):
+                if user_input.get(key) is not None:
+                    areas_config[area_id][key] = user_input[key]
             # Update config entry
             new_data = {
                 **self.config_entry.data,
@@ -1463,7 +1569,16 @@ class ThermostatContactSensorsOptionsFlow(config_entries.OptionsFlow):
                 )
             )
 
-        data_schema = vol.Schema(schema_dict)
+        for key in (CONF_AREA_MAX_HEATING_OVERSHOOT, CONF_AREA_MAX_COOLING_OVERSHOOT):
+            schema_dict[vol.Optional(key)] = selector.NumberSelector(selector.NumberSelectorConfig(
+                min=0.0, max=MAX_OVERSHOOT, step=0.1, mode=selector.NumberSelectorMode.BOX
+            ))
+        suggested = {
+            key: current_area_config[key]
+            for key in (CONF_AREA_MAX_HEATING_OVERSHOOT, CONF_AREA_MAX_COOLING_OVERSHOOT)
+            if current_area_config.get(key) is not None
+        }
+        data_schema = self.add_suggested_values_to_schema(vol.Schema(schema_dict), suggested)
 
         return self.async_show_form(
             step_id="area_config",
