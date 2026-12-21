@@ -26,6 +26,7 @@ A comprehensive Home Assistant custom integration that provides intelligent HVAC
 - **Cycle protection**: Minimum on/off times to protect HVAC equipment from rapid cycling
 - **Critical room protection**: Unoccupied rooms can still trigger HVAC if temperature falls too far from target
 - **Per-area occupancy gating**: Rooms with **Track Only When Occupied** enabled are excluded from critical protection and thermostat trend decisions while unoccupied
+- **Optional cycle hysteresis**: Keep active rooms conditioned beyond their comfort threshold, with outdoor scaling and per-area caps; safety checks always use extreme sensor readings
 
 ### Smart Vent Control
 - **Automatic vent management**: Controls cover entities (vents) based on occupancy and temperature
@@ -84,6 +85,7 @@ After setup, access the integration options to configure:
 - Configure temperature sensors and vents per area
 - Add per-area Predictive Comfort heat-load entities
 - Set per-area vent open delays
+- Optionally cap heating and cooling overshoot per area; blank inherits the global value and zero disables it for that area
 - Enable **Track Only When Occupied** for high-airflow areas that should keep vents closed and ignore temperature demand while empty
 
 #### Global Settings
@@ -101,6 +103,12 @@ After setup, access the integration options to configure:
 | **Maximum Closed Vents** | 3 | Maximum number of physical vents that may be closed at the same time; vent groups count by member vents |
 | **Vent Open Delay** | 30 sec | Seconds after occupancy before vents open (prevents false triggers) |
 | **Vent Debounce Time** | 30 sec | Minimum time between vent state changes |
+
+#### Cycle Hysteresis
+
+All hysteresis options default to disabled. **Room Temperature Aggregation** defaults to `extremum` (warmest for heating, coolest for cooling); `average` instead uses the mean of available room sensors for comfort and display. Critical protection remains extremum-based.
+
+Set **Heating Overshoot** or **Cooling Overshoot** to hold an HVAC cycle beyond the comfort target. Optional maximum values scale between configurable outdoor anchors; blank anchors use unit-aware defaults. An optional outdoor sensor or weather entity takes priority over the shared Predictive Comfort weather source, even when Predictive Comfort is disabled. **Critical Recovery Hysteresis** holds an already-critical room until it recovers inside a safe bound. Per-area caps can tighten or disable the house overshoot; heat-load rooms never receive cycle overshoot.
 
 #### Notification Settings
 - Notification service selection
@@ -125,6 +133,7 @@ Predictive Comfort Mode is disabled by default. When enabled, it evaluates curre
 | **Comfort Low / High** | 71°F / 74°F | Desired comfort band |
 | **Forecast Lookahead** | 6 hours | How far ahead weather influences predictions |
 | **Trigger Margin** | 0.5°F | Prediction must exceed the comfort band by this amount before pre-heating/pre-cooling |
+| **Predictive Latch Hysteresis** | 0 | Optional deadband for holding predictive pre-heating, pre-cooling, and room heat-load vetoes; bounded to the comfort band |
 | **Pre-Cool / Pre-Heat Offset** | 2°F / 1°F | How aggressively to move the target inside the comfort band |
 | **Outdoor Influence** | 0.10 | Weight applied to forecast heat/cold pressure |
 | **Forecast Trend Weight** | 0.75 | Extra weighting for the current-to-forecast warming trend so upcoming highs are less aggressive than immediate heat |

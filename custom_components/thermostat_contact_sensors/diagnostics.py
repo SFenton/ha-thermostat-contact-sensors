@@ -105,6 +105,12 @@ async def async_get_config_entry_diagnostics(
                 "determining_sensor": room_state.determining_sensor,
                 "determining_temperature": room_state.determining_temperature,
                 "target_temperature": room_state.target_temperature,
+                "turn_on_temperature": room_state.turn_on_temperature,
+                "turn_off_temperature": room_state.turn_off_temperature,
+                "cycle_latched": room_state.cycle_latched,
+                "effective_overshoot": room_state.effective_overshoot,
+                "critical_hold": room_state.critical_hold,
+                "critical_release_temperature": room_state.critical_release_temperature,
             }
 
         thermostat_control_state = {
@@ -120,6 +126,7 @@ async def async_get_config_entry_diagnostics(
             "recommended_action": ts.recommended_action.value if ts.recommended_action else None,
             "action_reason": ts.action_reason,
             "room_states": room_states,
+            "hysteresis": coordinator.thermostat_controller.get_hysteresis_diagnostics(),
         }
 
     # Get vent control state
@@ -146,6 +153,7 @@ async def async_get_config_entry_diagnostics(
                 "open_reason": area_state.open_reason,
                 "distance_from_target": area_state.distance_from_target,
                 "determining_temperature": area_state.determining_temperature,
+                "turn_off_temperature": area_state.turn_off_temperature,
                 "vents": vents,
             }
 
@@ -191,7 +199,12 @@ async def async_get_config_entry_diagnostics(
             "respect_user_off": coordinator.respect_user_off,
             "open_timeout": coordinator.open_timeout,
             "close_timeout": coordinator.close_timeout,
+            "predictive_latch": {
+                "mode": coordinator._predictive_latched_mode,
+                "veto_latched": coordinator._predictive_veto_latched,
+            },
         },
+        "hysteresis": coordinator.thermostat_controller.get_hysteresis_diagnostics(),
         "thermostat": thermostat_info,
         "contact_sensors": contact_sensors,
         "occupancy_state": occupancy_state,

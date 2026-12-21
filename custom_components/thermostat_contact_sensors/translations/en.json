@@ -28,7 +28,19 @@
       "already_configured": "This thermostat is already configured"
     }
   },
+  "selector": {
+    "satiation_aggregation": {
+      "options": {
+        "extremum": "Warmest/coolest sensor",
+        "average": "Average room temperature"
+      }
+    }
+  },
   "options": {
+    "error": {
+      "overshoot_max_below_base": "A nonzero maximum overshoot must not be below the base.",
+      "invalid_outdoor_anchors": "Heating cold must be below mild; cooling hot must be above mild."
+    },
     "step": {
       "init": {
         "title": "Thermostat Contact Sensors",
@@ -38,6 +50,7 @@
           "configure_area_sensors": "Configure Area Sensors",
           "global_settings": "Global Settings",
           "predictive_comfort": "Predictive Comfort Mode",
+          "cycle_hysteresis": "Cycle Hysteresis",
           "thermostat": "Change Thermostat"
         }
       },
@@ -68,7 +81,9 @@
           "sensors": "Other Sensors",
           "predictive_activity_entities": "Predictive Heat-Load Entities",
           "vents": "Vents (cover entities)",
-          "area_vent_open_delay_seconds": "Vent Open Delay (seconds, optional override)"
+          "area_vent_open_delay_seconds": "Vent Open Delay (seconds, optional override)",
+          "area_max_heating_overshoot": "Maximum Heating Overshoot",
+          "area_max_cooling_overshoot": "Maximum Cooling Overshoot"
         },
         "data_description": {
           "enabled": "When disabled, this area will be ignored by the integration",
@@ -80,7 +95,39 @@
           "sensors": "Other sensors in this area",
           "predictive_activity_entities": "Room-specific entities that may add heat load, such as PCs, TVs, amplifiers, or appliances. Predictive Comfort can learn their temperature impact from recorder history.",
           "vents": "Cover entities (vents) in this area. Can include individual vents or vent groups.",
-          "area_vent_open_delay_seconds": "Override the global vent open delay for this area. Leave empty to use global setting."
+          "area_vent_open_delay_seconds": "Override the global vent open delay for this area. Leave empty to use global setting.",
+          "area_max_heating_overshoot": "Caps the house heating overshoot for this area; blank inherits the house value, zero disables it.",
+          "area_max_cooling_overshoot": "Caps the house cooling overshoot for this area; blank inherits the house value, zero disables it."
+        }
+      },
+      "cycle_hysteresis": {
+        "title": "Cycle Hysteresis",
+        "description": "Configure room aggregation, cycle overshoot, and critical recovery.",
+        "data": {
+          "satiation_aggregation": "Room Temperature Aggregation",
+          "heating_overshoot": "Heating Overshoot",
+          "heating_overshoot_max": "Maximum Heating Overshoot",
+          "cooling_overshoot": "Cooling Overshoot",
+          "cooling_overshoot_max": "Maximum Cooling Overshoot",
+          "overshoot_outdoor_entity": "Outdoor Temperature Entity",
+          "heating_overshoot_outdoor_mild": "Heating Mild Outdoor Temperature",
+          "heating_overshoot_outdoor_cold": "Heating Cold Outdoor Temperature",
+          "cooling_overshoot_outdoor_mild": "Cooling Mild Outdoor Temperature",
+          "cooling_overshoot_outdoor_hot": "Cooling Hot Outdoor Temperature",
+          "critical_recovery_hysteresis": "Critical Recovery Hysteresis"
+        },
+        "data_description": {
+          "satiation_aggregation": "Use an extreme sensor or average temperature for room comfort; safety checks always use extremes.",
+          "heating_overshoot": "Degrees above the heating target before turning off; zero disables static overshoot.",
+          "heating_overshoot_max": "Maximum cold-weather overshoot; zero keeps the base value.",
+          "cooling_overshoot": "Degrees below the cooling target before turning off; zero disables static overshoot.",
+          "cooling_overshoot_max": "Maximum hot-weather overshoot; zero keeps the base value.",
+          "overshoot_outdoor_entity": "Optional sensor or weather entity; blank uses the shared weather source.",
+          "heating_overshoot_outdoor_mild": "At or above this temperature, use the base heating overshoot.",
+          "heating_overshoot_outdoor_cold": "At or below this temperature, use maximum heating overshoot.",
+          "cooling_overshoot_outdoor_mild": "At or below this temperature, use the base cooling overshoot.",
+          "cooling_overshoot_outdoor_hot": "At or above this temperature, use maximum cooling overshoot.",
+          "critical_recovery_hysteresis": "Recovery buffer after a room trips critical; zero disables the latch."
         }
       },
       "predictive_comfort": {
@@ -99,6 +146,7 @@
           "predictive_comfort_high": "Comfort High",
           "predictive_lookahead_hours": "Forecast Lookahead",
           "predictive_trigger_margin": "Trigger Margin",
+          "predictive_latch_hysteresis": "Predictive Latch Hysteresis",
           "predictive_precool_offset": "Pre-Cool Offset",
           "predictive_preheat_offset": "Pre-Heat Offset",
           "predictive_outdoor_influence": "Outdoor Influence",
@@ -129,6 +177,7 @@
           "predictive_comfort_high": "Upper end of the desired comfort band.",
           "predictive_lookahead_hours": "How far ahead weather forecast data should influence the prediction.",
           "predictive_trigger_margin": "How far beyond the comfort band the prediction must move before recommending pre-heat or pre-cool.",
+          "predictive_latch_hysteresis": "Deadband for holding predictive conditioning and heat-load vetoes; zero disables latches.",
           "predictive_precool_offset": "How far below comfort high to set cooling when pre-cooling.",
           "predictive_preheat_offset": "How far above comfort low to set heating when pre-heating.",
           "predictive_outdoor_influence": "Weight applied to forecast heat/cold pressure.",

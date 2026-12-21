@@ -23,6 +23,8 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .thermostat_control import SatiationReason
+
 if TYPE_CHECKING:
     from .occupancy import AreaOccupancyState
     from .thermostat_control import RoomTemperatureState
@@ -70,6 +72,7 @@ class AreaVentState:
     occupancy_start_time: datetime | None = None
     distance_from_target: float | None = None  # How far from target temp
     determining_temperature: float | None = None  # Actual temperature for priority sorting
+    turn_off_temperature: float | None = None
 
 
 @dataclass
@@ -874,7 +877,12 @@ class VentController:
                     # Compute deviation in the direction we care about.
                     # Positive = needs conditioning for the current effective mode.
                     need = 0.0
-                    if effective_mode == HVACMode.HEAT and area_low is not None:
+                    turn_off = getattr(temp_state, "turn_off_temperature", None)
+                    if temp_state is not None and not temp_state.is_satiated and turn_off is not None and effective_mode == HVACMode.HEAT:
+                        need = turn_off - temp
+                    elif temp_state is not None and not temp_state.is_satiated and turn_off is not None and effective_mode == HVACMode.COOL:
+                        need = temp - turn_off
+                    elif effective_mode == HVACMode.HEAT and area_low is not None:
                         need = area_low - temp
                     elif effective_mode == HVACMode.COOL and area_high is not None:
                         need = temp - area_high
@@ -1147,7 +1155,10 @@ class VentController:
             if temp_state and temp_state.determining_temperature is not None:
                 determining_temperature = temp_state.determining_temperature
                 # Calculate distance from target for prioritization
-                if temp_state.is_satiated:
+                turn_off = getattr(temp_state, "turn_off_temperature", None)
+                if not temp_state.is_satiated and turn_off is not None:
+                    distance_from_target = abs(determining_temperature - turn_off)
+                elif temp_state.is_satiated:
                     distance_from_target = 0.0
                 elif temp_state.target_temperature is not None:
                     distance_from_target = abs(
@@ -1212,6 +1223,8 @@ class VentController:
                     force_open_reason = "Floor protection"
                 elif is_force_open_critical:
                     force_open_reason = "Critical temperature"
+                elif getattr(temp_state, "satiation_reason", None) == SatiationReason.LATCHED_UNTIL_TURN_OFF:
+                    force_open_reason = f"Active unsatiated (latched until {temp_state.turn_off_temperature:.1f}°)"
                 elif predictive_driving and eco_mode and only_track_selected_rooms:
                     force_open_reason = "Active unsatiated (Predictive Comfort)"
                 elif restrict_force_open_to_tracked:
@@ -1238,6 +1251,7 @@ class VentController:
                 force_open_reason=force_open_reason,
                 now=now,
             )
+            area_state.turn_off_temperature = getattr(temp_state, "turn_off_temperature", None)
 
             control_state.area_states[area_id] = area_state
             control_state.total_vents += area_state.total_vent_count

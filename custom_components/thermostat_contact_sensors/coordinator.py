@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -34,10 +35,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.template import Template
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
     CONF_AREA_ENABLED,
     CONF_AREA_FORCE_TRACK_WHEN_CRITICAL,
+    CONF_AREA_MAX_COOLING_OVERSHOOT,
+    CONF_AREA_MAX_HEATING_OVERSHOOT,
     CONF_AREA_PLUME_SENSORS,
     CONF_AREA_TRACK_ONLY_WHEN_OCCUPIED,
     CONF_AREA_VENT_OPEN_DELAY_SECONDS,
@@ -46,10 +50,19 @@ from .const import (
     CONF_AWAY_PRESENCE_ENTITY,
     CONF_CLOSE_TIMEOUT,
     CONF_COOLING_BOOST_OFFSET,
+    CONF_COOLING_OVERSHOOT,
+    CONF_COOLING_OVERSHOOT_MAX,
+    CONF_COOLING_OVERSHOOT_OUTDOOR_HOT,
+    CONF_COOLING_OVERSHOOT_OUTDOOR_MILD,
     CONF_COUNT_UNAVAILABLE_VENTS_AS_CLOSED,
+    CONF_CRITICAL_RECOVERY_HYSTERESIS,
     CONF_ECO_MODE_CRITICAL_TRACKING,
     CONF_GRACE_PERIOD_MINUTES,
     CONF_HEATING_BOOST_OFFSET,
+    CONF_HEATING_OVERSHOOT,
+    CONF_HEATING_OVERSHOOT_MAX,
+    CONF_HEATING_OVERSHOOT_OUTDOOR_COLD,
+    CONF_HEATING_OVERSHOOT_OUTDOOR_MILD,
     CONF_MAX_CLOSED_VENTS,
     CONF_MIN_CYCLE_OFF_MINUTES,
     CONF_MIN_CYCLE_ON_MINUTES,
@@ -62,6 +75,7 @@ from .const import (
     CONF_NOTIFY_TITLE_PAUSED,
     CONF_NOTIFY_TITLE_RESUMED,
     CONF_OPEN_TIMEOUT,
+    CONF_OVERSHOOT_OUTDOOR_ENTITY,
     CONF_PREDICTIVE_ACTIVITY_ENTITIES,
     CONF_PREDICTIVE_ACTIVITY_HEAT_GAIN,
     CONF_PREDICTIVE_ALLOW_AWAY,
@@ -75,6 +89,7 @@ from .const import (
     CONF_PREDICTIVE_HISTORY_LOOKBACK_DAYS,
     CONF_PREDICTIVE_HUMIDITY_SENSITIVITY,
     CONF_PREDICTIVE_HUMIDITY_SENSORS,
+    CONF_PREDICTIVE_LATCH_HYSTERESIS,
     CONF_PREDICTIVE_LEARNING_REFRESH_INTERVAL,
     CONF_PREDICTIVE_LEARNING_WINDOW_MINUTES,
     CONF_PREDICTIVE_LOOKAHEAD_HOURS,
@@ -89,6 +104,7 @@ from .const import (
     CONF_PREDICTIVE_TREND_WEIGHT,
     CONF_PREDICTIVE_TRIGGER_MARGIN,
     CONF_PREDICTIVE_WEATHER_ENTITY,
+    CONF_SATIATION_AGGREGATION,
     CONF_SPLIT_VENT_GROUPS,
     CONF_TEMPERATURE_DEADBAND,
     CONF_TEMPERATURE_SENSORS,
@@ -162,6 +178,8 @@ from .const import (
     HEAT_LOAD_COOLDOWN_MARGIN_C,
     HEAT_LOAD_COOLDOWN_MARGIN_F,
     HEAT_LOAD_COOLDOWN_MAX_MINUTES,
+    HEAT_LOAD_PREHEAT_VETO_MARGIN_C,
+    HEAT_LOAD_PREHEAT_VETO_MARGIN_F,
     HEAT_LOAD_SAVE_INTERVAL_SECONDS,
     HEAT_LOAD_STORAGE_VERSION,
     PREDICTIVE_MODE_DISABLED,
@@ -169,12 +187,16 @@ from .const import (
     PREDICTIVE_MODE_INSUFFICIENT_DATA,
     PREDICTIVE_MODE_PRE_COOL,
     PREDICTIVE_MODE_PRE_HEAT,
+    SATIATION_AGGREGATION_AVERAGE,
+    SATIATION_AGGREGATION_EXTREMUM,
 )
 from .occupancy import RoomOccupancyTracker
 from .thermostat_control import (
+    SatiationReason,
     ThermostatAction,
     ThermostatController,
     ThermostatState,
+    aggregate_room_temperature,
     get_temperature_from_state,
     infer_temperature_unit_from_targets,
     is_room_satiated_for_cool,
@@ -237,6 +259,8 @@ class VentOnlyRoomTemperatureState:
     target_temperature: float | None = None
     target_temp_low: float | None = None
     target_temp_high: float | None = None
+    turn_off_temperature: float | None = None
+    satiation_reason: SatiationReason | None = None
 
 
 class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
@@ -263,6 +287,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         self.thermostat = thermostat
         self._areas_config = areas_config or {}
         self._options = options
+        self._predictive_latched_mode: str | None = None
+        self._predictive_veto_latched = False
 
         # State tracking
         self.is_paused = False
@@ -290,6 +316,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         thermostat_state = hass.states.get(thermostat)
         if thermostat_state is not None:
             state_unit = thermostat_state.attributes.get("unit_of_measurement")
+            if state_unit not in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
+                state_unit = thermostat_state.attributes.get("temperature_unit")
             if state_unit in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
                 temperature_unit = state_unit
         if temperature_unit not in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
@@ -378,6 +406,9 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             ),
             area_thermostats_getter=lambda: getattr(self, "area_thermostats", {}),
             global_thermostat_getter=lambda: getattr(self, "global_thermostat", None),
+            temperature_unit=self._temperature_unit,
+            area_overshoot_caps=self.get_area_overshoot_caps(),
+            **self._hysteresis_controller_options(),
         )
 
         # Vent controller
@@ -454,6 +485,57 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
     def options(self) -> dict[str, Any]:
         """Return a copy of the current coordinator options."""
         return dict(self._options)
+
+    def _hysteresis_controller_options(self) -> dict[str, Any]:
+        return {
+            "satiation_aggregation": self._options.get(CONF_SATIATION_AGGREGATION, SATIATION_AGGREGATION_EXTREMUM),
+            "heating_overshoot": self._options.get(CONF_HEATING_OVERSHOOT, 0.0),
+            "heating_overshoot_max": self._options.get(CONF_HEATING_OVERSHOOT_MAX, 0.0),
+            "cooling_overshoot": self._options.get(CONF_COOLING_OVERSHOOT, 0.0),
+            "cooling_overshoot_max": self._options.get(CONF_COOLING_OVERSHOOT_MAX, 0.0),
+            "heating_overshoot_outdoor_mild": self._options.get(CONF_HEATING_OVERSHOOT_OUTDOOR_MILD),
+            "heating_overshoot_outdoor_cold": self._options.get(CONF_HEATING_OVERSHOOT_OUTDOOR_COLD),
+            "cooling_overshoot_outdoor_mild": self._options.get(CONF_COOLING_OVERSHOOT_OUTDOOR_MILD),
+            "cooling_overshoot_outdoor_hot": self._options.get(CONF_COOLING_OVERSHOOT_OUTDOOR_HOT),
+            "critical_recovery_hysteresis": self._options.get(CONF_CRITICAL_RECOVERY_HYSTERESIS, 0.0),
+        }
+
+    def get_area_overshoot_caps(self) -> dict[str, tuple[float | None, float | None]]:
+        """Return per-area heating and cooling caps."""
+        return {
+            area_id: (config.get(CONF_AREA_MAX_HEATING_OVERSHOOT), config.get(CONF_AREA_MAX_COOLING_OVERSHOOT))
+            for area_id, config in self._areas_config.items() if config.get(CONF_AREA_ENABLED, True)
+        }
+
+    def get_outdoor_temperature(self, target_unit: str) -> tuple[float | None, str | None]:
+        """Read outdoor temperature in the same explicit unit as the control targets."""
+        entity = self._options.get(CONF_OVERSHOOT_OUTDOOR_ENTITY) or self._resolved_predictive_weather_entity()
+        if not entity:
+            return None, None
+        state = self.hass.states.get(entity)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None, entity
+        if entity.startswith("weather."):
+            raw = state.attributes.get("temperature")
+            source_unit = state.attributes.get("temperature_unit")
+        elif entity.startswith("sensor."):
+            raw = state.state
+            source_unit = state.attributes.get("unit_of_measurement")
+        else:
+            return None, entity
+        if raw in (None, STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None, entity
+        try:
+            value = float(raw)
+        except (ValueError, TypeError):
+            return None, entity
+        if not math.isfinite(value):
+            return None, entity
+        if source_unit in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT) and target_unit in (
+            UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT
+        ) and source_unit != target_unit:
+            value = TemperatureConverter.convert(value, source_unit, target_unit)
+        return value, entity
 
     @property
     def eco_mode(self) -> bool:
@@ -1250,6 +1332,7 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 mode_for_eval = state_for_mode.inferred_hvac_mode
 
         deadband = self._options.get(CONF_TEMPERATURE_DEADBAND, DEFAULT_TEMPERATURE_DEADBAND)
+        aggregation = self._options.get(CONF_SATIATION_AGGREGATION, SATIATION_AGGREGATION_EXTREMUM)
         target_unit = self.temperature_unit
         if state_for_mode is not None:
             target_unit = infer_temperature_unit_from_targets(
@@ -1314,6 +1397,19 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 )
                 continue
 
+            if state_for_mode is not None and area_id in state_for_mode.room_states:
+                room = state_for_mode.room_states[area_id]
+                if room.cycle_latched or room.turn_off_temperature is not None or room.critical_hold:
+                    result[area_id] = VentOnlyRoomTemperatureState(
+                        determining_temperature=room.determining_temperature,
+                        determining_sensor=room.determining_sensor, sensor_readings=readings,
+                        is_satiated=room.is_satiated, is_critical=room.is_critical,
+                        critical_reason=room.critical_reason, target_temperature=room.target_temperature,
+                        target_temp_low=room.target_temp_low, target_temp_high=room.target_temp_high,
+                        turn_off_temperature=room.turn_off_temperature, satiation_reason=room.satiation_reason,
+                    )
+                    continue
+
             determining_sensor: str | None
             determining_temp: float | None
             is_satiated: bool
@@ -1324,28 +1420,38 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                     target = area_target_temp_low
                 if target is not None:
                     is_satiated, determining_sensor, determining_temp = is_room_satiated_for_heat(
-                        readings, target, deadband
+                        readings, target, deadband, aggregation
                     )
                 else:
                     is_satiated = False
-                    avg = sum(readings.values()) / len(readings)
-                    determining_sensor, determining_temp = min(
-                        readings.items(), key=lambda x: abs(x[1] - avg)
-                    )
+                    if aggregation == SATIATION_AGGREGATION_AVERAGE:
+                        determining_sensor, determining_temp = aggregate_room_temperature(
+                            readings, mode_for_eval, aggregation
+                        )
+                    else:
+                        avg = sum(readings.values()) / len(readings)
+                        determining_sensor, determining_temp = min(
+                            readings.items(), key=lambda x: abs(x[1] - avg)
+                        )
             elif state_for_mode is not None and mode_for_eval == HVACMode.COOL:
                 target = area_target_temp
                 if target is None:
                     target = area_target_temp_high
                 if target is not None:
                     is_satiated, determining_sensor, determining_temp = is_room_satiated_for_cool(
-                        readings, target, deadband
+                        readings, target, deadband, aggregation
                     )
                 else:
                     is_satiated = False
-                    avg = sum(readings.values()) / len(readings)
-                    determining_sensor, determining_temp = min(
-                        readings.items(), key=lambda x: abs(x[1] - avg)
-                    )
+                    if aggregation == SATIATION_AGGREGATION_AVERAGE:
+                        determining_sensor, determining_temp = aggregate_room_temperature(
+                            readings, mode_for_eval, aggregation
+                        )
+                    else:
+                        avg = sum(readings.values()) / len(readings)
+                        determining_sensor, determining_temp = min(
+                            readings.items(), key=lambda x: abs(x[1] - avg)
+                        )
             elif state_for_mode is not None and mode_for_eval == HVACMode.HEAT_COOL:
                 if (
                     area_target_temp_low is not None
@@ -1360,25 +1466,38 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                         area_target_temp_low,
                         area_target_temp_high,
                         deadband,
+                        aggregation,
                     )
                 else:
                     is_satiated = False
+                    if aggregation == SATIATION_AGGREGATION_AVERAGE:
+                        determining_sensor, determining_temp = aggregate_room_temperature(
+                            readings, mode_for_eval, aggregation
+                        )
+                    else:
+                        avg = sum(readings.values()) / len(readings)
+                        determining_sensor, determining_temp = min(
+                            readings.items(), key=lambda x: abs(x[1] - avg)
+                        )
+            else:
+                # No reliable mode/targets. Use average when average aggregation is
+                # selected; preserve the legacy closest-sensor fallback for extremum.
+                is_satiated = False
+                if aggregation == SATIATION_AGGREGATION_AVERAGE:
+                    determining_sensor, determining_temp = aggregate_room_temperature(
+                        readings, mode_for_eval, aggregation
+                    )
+                else:
                     avg = sum(readings.values()) / len(readings)
                     determining_sensor, determining_temp = min(
                         readings.items(), key=lambda x: abs(x[1] - avg)
                     )
-            else:
-                # No reliable mode/targets. Match thermostat-control fallback:
-                # use average, and pick the sensor closest to that average.
-                is_satiated = False
-                avg = sum(readings.values()) / len(readings)
-                determining_sensor, determining_temp = min(
-                    readings.items(), key=lambda x: abs(x[1] - avg)
-                )
 
             is_critical = False
             critical_reason = None
             target_temperature = area_target_temp
+            latched = self.thermostat_controller.get_latched_critical_mode(area_id)
+            hyst = self._options.get(CONF_CRITICAL_RECOVERY_HYSTERESIS, 0.0)
             if mode_for_eval == HVACMode.HEAT:
                 target = area_target_temp if area_target_temp is not None else area_target_temp_low
                 target_temperature = target
@@ -1391,6 +1510,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                             f"Temperature {hottest_temp:.1f}° is {target - hottest_temp:.1f}° "
                             f"below heat target {target:.1f}° (threshold: {threshold:.1f}°)"
                         )
+                    elif hyst > 0 and latched == "heat":
+                        release = min(target - threshold + hyst, target - deadband)
+                        if hottest_temp < release:
+                            is_critical = True
+                            critical_reason = f"Temperature {hottest_temp:.1f}° (recovering until {release:.1f}°)"
             elif mode_for_eval == HVACMode.COOL:
                 target = area_target_temp if area_target_temp is not None else area_target_temp_high
                 target_temperature = target
@@ -1403,6 +1527,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                             f"Temperature {coldest_temp:.1f}° is {coldest_temp - target:.1f}° "
                             f"above cool target {target:.1f}° (threshold: {threshold:.1f}°)"
                         )
+                    elif hyst > 0 and latched == "cool":
+                        release = max(target + threshold - hyst, target + deadband)
+                        if coldest_temp > release:
+                            is_critical = True
+                            critical_reason = f"Temperature {coldest_temp:.1f}° (recovering until {release:.1f}°)"
             elif (
                 mode_for_eval == HVACMode.HEAT_COOL
                 and area_target_temp_low is not None
@@ -1425,6 +1554,18 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                         f"Temperature {warmest_temp:.1f}° is {warmest_temp - area_target_temp_high:.1f}° "
                         f"above cool target {area_target_temp_high:.1f}° (threshold: {cool_threshold:.1f}°)"
                     )
+                elif hyst > 0 and latched == "heat":
+                    release = min(area_target_temp_low - heat_threshold + hyst, area_target_temp_low - deadband)
+                    if coldest_temp < release:
+                        is_critical = True
+                        determining_sensor, determining_temp = min(readings.items(), key=lambda x: x[1])
+                        critical_reason = f"Temperature {coldest_temp:.1f}° (recovering until {release:.1f}°)"
+                elif hyst > 0 and latched == "cool":
+                    release = max(area_target_temp_high + cool_threshold - hyst, area_target_temp_high + deadband)
+                    if warmest_temp > release:
+                        is_critical = True
+                        determining_sensor, determining_temp = max(readings.items(), key=lambda x: x[1])
+                        critical_reason = f"Temperature {warmest_temp:.1f}° (recovering until {release:.1f}°)"
 
             result[area_id] = VentOnlyRoomTemperatureState(
                 determining_temperature=determining_temp,
@@ -1436,6 +1577,7 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 target_temperature=target_temperature,
                 target_temp_low=area_target_temp_low,
                 target_temp_high=area_target_temp_high,
+                satiation_reason=SatiationReason.SATIATED if is_satiated else SatiationReason.NOT_SATIATED,
             )
 
         return result
@@ -1633,10 +1775,15 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
 
         # Evaluate what action should be taken
         predictive_request = self._predictive_control_request()
+        targets = eco_away_targets if eco_away_targets is not None else self.thermostat_controller.get_target_temperatures()
+        outdoor_unit = infer_temperature_unit_from_targets(*targets, fallback=self.temperature_unit)
+        outdoor_temperature, outdoor_entity = self.get_outdoor_temperature(outdoor_unit)
+        now = dt_util.utcnow()
         self._last_thermostat_state = self.thermostat_controller.evaluate_thermostat_action(
             active_areas=active_areas,
             area_temp_sensors=area_temp_sensors,
             inactive_areas=inactive_areas,
+            now=now,
             respect_user_off=self.respect_user_off,
             eco_mode=eco_mode_for_thermostat,
             eco_away_targets=eco_away_targets,
@@ -1651,7 +1798,12 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             predictive_target_temperature=predictive_request.get("target_temperature"),
             predictive_reason=predictive_request.get("reason"),
             heat_load_area_ids=self.heat_load_area_ids,
+            hvac_action=self.get_physical_thermostat_hvac_action(),
+            outdoor_temperature=outdoor_temperature,
+            outdoor_temperature_entity=outdoor_entity,
+            area_overshoot_caps=self.get_area_overshoot_caps(),
         )
+        self.thermostat_controller.commit_hysteresis_state(self._last_thermostat_state, now=now)
 
         self._refresh_vent_effective_mode_if_needed(self._last_thermostat_state)
 
@@ -1756,6 +1908,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
     def update_options(self, options: dict[str, Any]) -> None:
         """Update options from config entry."""
         self._options = options
+        for key, value in self._hysteresis_controller_options().items():
+            setattr(self.thermostat_controller, key, value)
+        self.thermostat_controller._area_overshoot_caps = self.get_area_overshoot_caps()
+        self._predictive_latched_mode = None
+        self._predictive_veto_latched = False
 
         # Update occupancy tracker
         self.occupancy_tracker.min_occupancy_minutes = options.get(
@@ -2110,6 +2267,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         self._teardown_predictive_tracking()
 
         if not self.predictive_comfort_enabled:
+            self._predictive_latched_mode = None
+            self._predictive_veto_latched = False
             self.predictive_result = self._predictive_disabled_result()
             self.async_set_updated_data(None)
             return
@@ -2455,6 +2614,8 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         humidity = self._average_numeric_states(self.predictive_humidity_sensors)
 
         if indoor_temperature is None:
+            self._predictive_latched_mode = None
+            self._predictive_veto_latched = False
             return {
                 "mode": PREDICTIVE_MODE_INSUFFICIENT_DATA,
                 "reason": "No indoor temperature data is available",
@@ -2467,6 +2628,15 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 "comfort_high": comfort_high,
                 "tracked_temperature_sensors": self.predictive_temperature_sensors,
             }
+        ineligible = (
+            self.integration_paused
+            or self.is_paused
+            or self.vacation_mode_active
+            or (self.away_mode_configured and self.is_away and not self.predictive_allow_away)
+        )
+        if ineligible:
+            self._predictive_latched_mode = None
+            self._predictive_veto_latched = False
 
         if forecast_high is None and current_outdoor_temperature is not None:
             forecast_high = current_outdoor_temperature
@@ -2559,6 +2729,14 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             CONF_PREDICTIVE_TRIGGER_MARGIN,
             DEFAULT_PREDICTIVE_TRIGGER_MARGIN,
         )
+        h = 0.0 if ineligible else max(0.0, self._option_float(CONF_PREDICTIVE_LATCH_HYSTERESIS, 0.0))
+        predictive_unit = infer_temperature_unit_from_targets(
+            comfort_low, comfort_high, fallback=self.temperature_unit
+        )
+        veto_margin = (
+            HEAT_LOAD_PREHEAT_VETO_MARGIN_C if predictive_unit == UnitOfTemperature.CELSIUS
+            else HEAT_LOAD_PREHEAT_VETO_MARGIN_F
+        )
         mode = PREDICTIVE_MODE_IDLE
         target_temperature: float | None = None
         target_hvac_mode: str | None = None
@@ -2572,7 +2750,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 DEFAULT_PREDICTIVE_PREHEAT_OFFSET,
             ),
         )
-        predicts_cold = heating_predicted_temperature < comfort_low - trigger_margin
+        prev_pre_heat = self._predictive_latched_mode == PREDICTIVE_MODE_PRE_HEAT and h > 0
+        prev_pre_cool = self._predictive_latched_mode == PREDICTIVE_MODE_PRE_COOL and h > 0
+        enter_heat = max(comfort_low, preheat_target - h)
+        predicts_cold = heating_predicted_temperature < (comfort_low - trigger_margin + (h if prev_pre_heat else 0.0))
+        indoor_below_preheat = heating_indoor_temperature < (preheat_target if prev_pre_heat else enter_heat)
 
         # Pre-heat is checked first: when the house outside self-heating rooms is
         # cold, room-scoped heat must not trigger whole-house cooling instead.
@@ -2581,18 +2763,33 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         # and holding HEAT would keep it from cooling while it is too warm.
         # Also veto speculative pre-heat when a room has an active heat load and
         # the rest of the house is already comfortably above comfort_low (+0.5).
-        heat_load_preheat_veto = (
-            bool(heat_load_area_ids)
-            and heating_indoor_temperature >= comfort_low + 0.5
+        veto_release = max(comfort_low, comfort_low + veto_margin - h)
+        heat_load_preheat_veto = False
+        heat_load_preheat_veto_held = False
+        if heat_load_area_ids:
+            if heating_indoor_temperature >= comfort_low + veto_margin:
+                heat_load_preheat_veto = True
+            elif h > 0 and self._predictive_veto_latched and heating_indoor_temperature >= veto_release:
+                heat_load_preheat_veto = True
+                heat_load_preheat_veto_held = True
+        self._predictive_veto_latched = heat_load_preheat_veto
+        precool_target = max(
+            comfort_low, comfort_high - self._option_float(CONF_PREDICTIVE_PRECOOL_OFFSET, DEFAULT_PREDICTIVE_PRECOOL_OFFSET)
         )
+        enter_cool = min(comfort_high, precool_target + h)
+        predicts_hot = predicted_temperature > (comfort_high + trigger_margin - (h if prev_pre_cool else 0.0))
+        indoor_above_precool = h == 0.0 or indoor_temperature > (precool_target if prev_pre_cool else enter_cool)
+        pre_heat_held = False
+        pre_cool_held = False
         if (
             predicts_cold
-            and heating_indoor_temperature < preheat_target
+            and indoor_below_preheat
             and not heat_load_preheat_veto
         ):
             mode = PREDICTIVE_MODE_PRE_HEAT
             target_temperature = preheat_target
             target_hvac_mode = HVACMode.HEAT
+            pre_heat_held = prev_pre_heat and (heating_predicted_temperature >= comfort_low - trigger_margin or heating_indoor_temperature >= enter_heat)
             reasons.append(
                 f"Predicted indoor temperature {heating_predicted_temperature:.1f}°F is below "
                 f"comfort low {comfort_low:.1f}°F"
@@ -2603,21 +2800,17 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
                 f"(above comfort low {comfort_low:.1f}°F) while heat-loaded room(s) "
                 f"{', '.join(heat_load_area_ids)} are active"
             )
-        elif predicted_temperature > comfort_high + trigger_margin:
+        elif predicts_hot and indoor_above_precool and not (predicts_cold and heat_load_preheat_veto):
             mode = PREDICTIVE_MODE_PRE_COOL
-            target_temperature = max(
-                comfort_low,
-                comfort_high
-                - self._option_float(
-                    CONF_PREDICTIVE_PRECOOL_OFFSET,
-                    DEFAULT_PREDICTIVE_PRECOOL_OFFSET,
-                ),
-            )
+            target_temperature = precool_target
             target_hvac_mode = HVACMode.COOL
+            pre_cool_held = prev_pre_cool and (predicted_temperature <= comfort_high + trigger_margin or indoor_temperature <= enter_cool)
             reasons.append(
                 f"Predicted indoor temperature {predicted_temperature:.1f}°F exceeds "
                 f"comfort high {comfort_high:.1f}°F"
             )
+        elif predicts_hot and not indoor_above_precool and not (predicts_cold and heat_load_preheat_veto):
+            reasons.append("Pre-cool skipped: indoor temperature already at or below pre-cool re-entry threshold")
         elif predicts_cold:
             reasons.append(
                 f"Pre-heat skipped: predicted {heating_predicted_temperature:.1f}°F is below "
@@ -2642,6 +2835,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         if trend_pressure:
             reasons.append(f"Outdoor warming trend effect: +{trend_pressure:.1f}°F")
 
+        self._predictive_latched_mode = (
+            mode if not ineligible and mode in (PREDICTIVE_MODE_PRE_HEAT, PREDICTIVE_MODE_PRE_COOL) else None
+        )
+        if ineligible:
+            self._predictive_veto_latched = False
         return {
             "mode": mode,
             "reason": reasons[0],
@@ -2689,6 +2887,11 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
             "tracked_temperature_sensors": self.predictive_temperature_sensors,
             "tracked_humidity_sensors": self.predictive_humidity_sensors,
             "tracked_activity_entities": self.predictive_activity_entities,
+            "predictive_latch_hysteresis": h,
+            "pre_heat_held": pre_heat_held,
+            "pre_cool_held": pre_cool_held,
+            "heat_load_preheat_veto": heat_load_preheat_veto,
+            "heat_load_preheat_veto_held": heat_load_preheat_veto_held,
         }
 
     async def _async_apply_predictive_result(self, result: dict[str, Any]) -> None:
@@ -3134,6 +3337,16 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
         if new_state is None:
             return
 
+        old_hvac_action = old_state.attributes.get("hvac_action") if old_state else None
+        new_hvac_action = new_state.attributes.get("hvac_action")
+        active_cycle_mode = self.thermostat_controller.active_cycle_mode
+        active_actions = (
+            {"heating", "preheating", "defrosting"} if active_cycle_mode == HVACMode.HEAT else
+            {"cooling", "drying"} if active_cycle_mode == HVACMode.COOL else set()
+        )
+        if new_hvac_action in active_actions or old_hvac_action in active_actions:
+            self.thermostat_controller.note_active_hvac_action(dt_util.utcnow())
+
         # Ignore unavailable/unknown states
         if new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
@@ -3156,8 +3369,6 @@ class ThermostatContactSensorsCoordinator(DataUpdateCoordinator):
 
         # Keep coordinator entities (including vTherms) fresh when the physical thermostat
         # changes state or key attributes like hvac_action.
-        old_hvac_action = old_state.attributes.get("hvac_action") if old_state else None
-        new_hvac_action = new_state.attributes.get("hvac_action")
         if new_hvac_action == "heating" or (
             old_hvac_action == "heating" and new_hvac_action != "heating"
         ):
